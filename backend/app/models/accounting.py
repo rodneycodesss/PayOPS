@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint, Index
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin, TenantMixin
@@ -83,6 +83,8 @@ class LedgerEntry(Base, TimestampMixin, TenantMixin):
     description: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     __table_args__ = (
+        CheckConstraint("entry_type IN ('DEBIT', 'CREDIT')", name="ck_ledger_entry_type"),
+        CheckConstraint("amount > 0", name="ck_ledger_amount_positive"),
         Index("ix_ledger_tenant_account", "tenant_id", "account_id"),
     )
 

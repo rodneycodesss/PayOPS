@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
-from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint, Index
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin, TenantMixin
@@ -32,6 +32,7 @@ class Invoice(Base, TimestampMixin, TenantMixin):
     paid_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"), nullable=False)
     balance_due: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), default="KES", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     
@@ -50,9 +51,11 @@ class Invoice(Base, TimestampMixin, TenantMixin):
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "invoice_number", name="uq_invoices_tenant_number"),
+        CheckConstraint("total_amount >= 0 AND paid_amount >= 0", name="ck_invoices_amounts_non_negative"),
         Index("ix_invoices_tenant_status", "tenant_id", "status"),
         Index("ix_invoices_tenant_due", "tenant_id", "due_date"),
     )
+    __mapper_args__ = {"version_id_col": version}
 
     # Relationships
     customer: Mapped[Optional["Customer"]] = relationship("Customer")

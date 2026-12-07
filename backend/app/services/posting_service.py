@@ -2,9 +2,9 @@ import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
-from sqlalchemy import select, func, and_, case
+from sqlalchemy import event, inspect, select, func, and_, case
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.accounting import ChartOfAccounts, JournalEntry, LedgerEntry
 from app.models.invoices import Invoice
@@ -21,6 +21,144 @@ from app.services.audit_service import AuditService
 class UnbalancedJournalEntryError(ValueError):
     """Raised when journal debits do not equal credits."""
     pass
+
+
+class ImmutableLedgerError(ValueError):
+    """Raised when code attempts to mutate or delete a posted journal or ledger entry."""
+    pass
+
+
+_IMMUTABLE_JOURNAL_FIELDS = {
+    "tenant_id",
+    "entry_number",
+    "entry_date",
+    "narration",
+    "reference_type",
+    "reference_id",
+    "is_reversal",
+    "reversed_entry_id",
+    "posted_at",
+    "posted_by",
+}
+
+
+def _track_touched_journal(session: Session, journal_id: Optional[str]) -> None:
+    if not journal_id:
+        return
+    bucket = session.info.setdefault("_touched_journal_ids", set())
+    bucket.add(journal_id)
+
+
+def _get_journal_status(session: Session, journal_id: str) -> Optional[str]:
+    with session.no_autoflush:
+        res = session.execute(
+            select(JournalEntry.status).where(JournalEntry.id == journal_id)
+        ).scalar_one_or_none()
+        return res
+
+
+@event.listens_for(Session, "before_flush")
+def _enforce_posted_ledger_immutability(session: Session, flush_context, instances) -> None:
+    """
+    Blocks in-place modification or deletion of POSTED/REVERSED journal and ledger rows.
+    Corrections must happen via new reversing or adjusting entries.
+    """
+    for obj in list(session.deleted):
+        if isinstance(obj, LedgerEntry):
+            parent_status = _get_journal_status(session, obj.journal_entry_id)
+            if parent_status in ("POSTED", "REVERSED"):
+                raise ImmutableLedgerError(
+                    "Posted ledger lines cannot be deleted; create a reversing or adjusting entry instead."
+                )
+        elif isinstance(obj, JournalEntry):
+            hist = inspect(obj).attrs.status.history
+            prior_status = hist.deleted[0] if hist.deleted else obj.status
+            if prior_status in ("POSTED", "REVERSED"):
+                raise ImmutableLedgerError(
+                    "Posted journal entries cannot be deleted; create a reversing entry instead."
+                )
+
+    for obj in list(session.dirty):
+        if isinstance(obj, LedgerEntry) and session.is_modified(obj, include_collections=False):
+            parent_status = _get_journal_status(session, obj.journal_entry_id)
+            if parent_status in ("POSTED", "REVERSED"):
+                raise ImmutableLedgerError(
+                    "Posted ledger lines cannot be modified; post an adjusting or reversing entry instead."
+                )
+            _track_touched_journal(session, obj.journal_entry_id)
+        elif isinstance(obj, JournalEntry) and session.is_modified(obj, include_collections=False):
+            state = inspect(obj)
+            hist = state.attrs.status.history
+            prior_status = hist.deleted[0] if hist.deleted else obj.status
+            if prior_status in ("POSTED", "REVERSED"):
+                if prior_status == "REVERSED" and hist.added:
+                    raise ImmutableLedgerError(
+                        "Reversed journal entries cannot transition status again."
+                    )
+                if prior_status == "POSTED" and hist.added and obj.status != "REVERSED":
+                    raise ImmutableLedgerError(
+                        "Posted journal entries may only transition to REVERSED via reverse_journal_entry."
+                    )
+                for field_name in _IMMUTABLE_JOURNAL_FIELDS:
+                    attr_hist = state.attrs[field_name].history
+                    if attr_hist.has_changes():
+                        raise ImmutableLedgerError(
+                            f"Field '{field_name}' on posted journal entry '{obj.entry_number}' is immutable."
+                        )
+            _track_touched_journal(session, obj.id)
+
+    for obj in list(session.new):
+        if isinstance(obj, JournalEntry) and obj.status == "POSTED":
+            _track_touched_journal(session, obj.id)
+        elif isinstance(obj, LedgerEntry):
+            _track_touched_journal(session, obj.journal_entry_id)
+
+
+@event.listens_for(Session, "before_commit")
+def _enforce_posted_journal_balance(session: Session) -> None:
+    """
+    Verifies before COMMIT that every POSTED journal touched in this transaction
+    has at least two lines and strictly equals sum(DEBIT) == sum(CREDIT).
+    """
+    journal_ids = session.info.get("_touched_journal_ids")
+    if not journal_ids:
+        return
+    for jid in list(journal_ids):
+        with session.no_autoflush:
+            status = session.execute(
+                select(JournalEntry.status).where(JournalEntry.id == jid)
+            ).scalar_one_or_none()
+            if status != "POSTED":
+                continue
+            row = session.execute(
+                select(
+                    func.count(LedgerEntry.id),
+                    func.coalesce(
+                        func.sum(case((LedgerEntry.entry_type == "DEBIT", LedgerEntry.amount), else_=Decimal("0.00"))),
+                        Decimal("0.00"),
+                    ),
+                    func.coalesce(
+                        func.sum(case((LedgerEntry.entry_type == "CREDIT", LedgerEntry.amount), else_=Decimal("0.00"))),
+                        Decimal("0.00"),
+                    ),
+                ).where(LedgerEntry.journal_entry_id == jid)
+            ).one()
+        line_count, total_debits, total_credits = int(row[0] or 0), Decimal(str(row[1])), Decimal(str(row[2]))
+        if line_count < 2 or total_debits != total_credits:
+            raise UnbalancedJournalEntryError(
+                f"Journal {jid} violates double-entry balance: lines={line_count}, debits={total_debits}, credits={total_credits}"
+            )
+
+
+@event.listens_for(Session, "after_commit")
+def _clear_touched_journals_on_commit(session: Session) -> None:
+    session.info.pop("_touched_journal_ids", None)
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_touched_journals_on_rollback(session: Session) -> None:
+    if not session.in_transaction():
+        session.info.pop("_touched_journal_ids", None)
 
 
 class PostingService:
@@ -60,6 +198,7 @@ class PostingService:
         user_id: Optional[str] = None,
         is_reversal: bool = False,
         reversed_entry_id: Optional[str] = None,
+        commit: bool = True,
     ) -> JournalEntry:
         """
         Creates and posts a journal entry enforcing the double-entry invariant:
@@ -153,8 +292,11 @@ class PostingService:
             },
         )
 
-        await db.commit()
-        await db.refresh(journal)
+        if commit:
+            await db.commit()
+            await db.refresh(journal)
+        else:
+            await db.flush()
         return journal
 
     @classmethod
@@ -165,6 +307,7 @@ class PostingService:
         journal_entry_id: str,
         reason: str,
         user_id: Optional[str] = None,
+        commit: bool = True,
     ) -> JournalEntry:
         """
         Reverses an existing posted journal entry:
@@ -216,9 +359,35 @@ class PostingService:
             user_id=user_id,
             is_reversal=True,
             reversed_entry_id=original.id,
+            commit=commit,
         )
 
         return reversal_journal
+
+    @classmethod
+    async def post_adjusting_entry(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        narration: str,
+        reference_id: Optional[str],
+        lines: List[LedgerLineCreate],
+        entry_date: Optional[date] = None,
+        user_id: Optional[str] = None,
+        commit: bool = True,
+    ) -> JournalEntry:
+        """Creates an immutable adjusting journal entry instead of modifying posted rows."""
+        return await cls.create_and_post_journal(
+            db=db,
+            tenant_id=tenant_id,
+            entry_date=entry_date or date.today(),
+            narration=narration,
+            reference_type="ADJUSTMENT",
+            reference_id=reference_id,
+            lines=lines,
+            user_id=user_id,
+            commit=commit,
+        )
 
     @classmethod
     async def post_invoice_issuance(
@@ -227,6 +396,7 @@ class PostingService:
         tenant_id: str,
         invoice: Invoice,
         user_id: Optional[str] = None,
+        commit: bool = True,
     ) -> JournalEntry:
         """
         Automated posting when an invoice is issued:
@@ -268,6 +438,7 @@ class PostingService:
             reference_id=invoice.id,
             lines=lines,
             user_id=user_id,
+            commit=commit,
         )
 
     @classmethod
@@ -277,6 +448,7 @@ class PostingService:
         tenant_id: str,
         payment: Payment,
         user_id: Optional[str] = None,
+        commit: bool = True,
     ) -> JournalEntry:
         """
         Automated posting upon receipt and reconciliation of payment:
@@ -324,6 +496,123 @@ class PostingService:
             reference_id=payment.id,
             lines=lines,
             user_id=user_id,
+            commit=commit,
+        )
+
+    @classmethod
+    async def post_reconciliation_allocation(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        payment: Payment,
+        invoice: Invoice,
+        match_id: str,
+        allocation_amount: Decimal,
+        overpayment_credited: Decimal = Decimal("0.00"),
+        user_id: Optional[str] = None,
+        commit: bool = False,
+    ) -> Optional[JournalEntry]:
+        """
+        Posts balanced double-entry ledger lines inside the caller's DB transaction
+        for a payment-to-invoice match (including overpayment credit liability 2110).
+        If an earlier Tuma webhook clearing journal already posted DR 1010 / CR 1200
+        for payment.provider_reference, creates an adjusting reclassification for
+        any overpayment rather than mutating or double-posting.
+        """
+        prior_stmt = (
+            select(JournalEntry)
+            .where(
+                JournalEntry.tenant_id == tenant_id,
+                JournalEntry.reference_type == "PAYMENT",
+                JournalEntry.reference_id == payment.provider_reference,
+                JournalEntry.status == "POSTED",
+            )
+            .order_by(JournalEntry.created_at.desc())
+            .limit(1)
+        )
+        prior_journal = (await db.execute(prior_stmt)).scalar_one_or_none()
+
+        entry_date = (
+            payment.payment_date.date()
+            if isinstance(payment.payment_date, datetime)
+            else payment.payment_date
+        )
+
+        if prior_journal:
+            if overpayment_credited > Decimal("0.00"):
+                return await cls.create_and_post_journal(
+                    db=db,
+                    tenant_id=tenant_id,
+                    entry_date=entry_date,
+                    narration=(
+                        f"Overpayment credit reclassification for {invoice.invoice_number} "
+                        f"({payment.provider_reference})"
+                    ),
+                    reference_type="OVERPAYMENT_ADJUSTMENT",
+                    reference_id=match_id,
+                    lines=[
+                        LedgerLineCreate(
+                            account_code="1200",
+                            entry_type="DEBIT",
+                            amount=overpayment_credited,
+                            description=f"Reclassify unapplied receipt from AR ({prior_journal.entry_number})",
+                        ),
+                        LedgerLineCreate(
+                            account_code="2110",
+                            entry_type="CREDIT",
+                            amount=overpayment_credited,
+                            description=f"Customer overpayment credit liability ({payment.provider_reference})",
+                        ),
+                    ],
+                    user_id=user_id,
+                    commit=commit,
+                )
+            return prior_journal
+
+        clearing_account = (
+            "1010" if payment.provider in ("TUMA", "TUMA_MPESA", "DARAJA") else "1020"
+        )
+        total_debit = allocation_amount + overpayment_credited
+        if total_debit <= Decimal("0.00"):
+            return None
+
+        lines: List[LedgerLineCreate] = [
+            LedgerLineCreate(
+                account_code=clearing_account,
+                entry_type="DEBIT",
+                amount=total_debit,
+                description=f"Reconciled receipt via {payment.provider} ({payment.provider_reference})",
+            ),
+        ]
+        if allocation_amount > Decimal("0.00"):
+            lines.append(
+                LedgerLineCreate(
+                    account_code="1200",
+                    entry_type="CREDIT",
+                    amount=allocation_amount,
+                    description=f"Settlement of {invoice.invoice_number} ({payment.provider_reference})",
+                )
+            )
+        if overpayment_credited > Decimal("0.00"):
+            lines.append(
+                LedgerLineCreate(
+                    account_code="2110",
+                    entry_type="CREDIT",
+                    amount=overpayment_credited,
+                    description=f"Customer overpayment credit liability ({payment.provider_reference})",
+                )
+            )
+
+        return await cls.create_and_post_journal(
+            db=db,
+            tenant_id=tenant_id,
+            entry_date=entry_date,
+            narration=f"Reconciliation allocation {invoice.invoice_number} ({payment.provider_reference})",
+            reference_type="RECONCILIATION_MATCH",
+            reference_id=match_id,
+            lines=lines,
+            user_id=user_id,
+            commit=commit,
         )
 
     @classmethod

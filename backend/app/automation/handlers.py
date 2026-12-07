@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 
@@ -31,6 +31,10 @@ class TumaPollPayload(BaseModel):
 
 class ExceptionDigestPayload(BaseModel):
     notify_channel: str = Field(default="INTERNAL", max_length=30)
+
+
+class EodSettlementPayload(BaseModel):
+    target_date: Optional[str] = Field(default=None, max_length=10)
 
 
 @job_registry.register(
@@ -152,3 +156,27 @@ async def handle_exception_digest(ctx: JobExecutionContext, payload: ExceptionDi
         "open_exceptions_count": len(open_exceptions),
         "exception_ids": [ex.id for ex in open_exceptions[:20]],
     }
+
+
+@job_registry.register(
+    job_type="reconciliation.eod_settlement",
+    payload_model=EodSettlementPayload,
+    description="Reconciles daily Tuma collections, GL clearing accounts, and bank CSV credits for drift.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=True,
+)
+async def handle_eod_settlement_reconciliation(
+    ctx: JobExecutionContext, payload: EodSettlementPayload
+) -> Dict[str, Any]:
+    from datetime import date
+
+    parsed_date = date.fromisoformat(payload.target_date) if payload.target_date else None
+    result = await ReconciliationService.run_eod_settlement_reconciliation(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        target_date=parsed_date,
+        user_id=ctx.job.created_by,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_eod_settlement_completed", job_id=ctx.job.id, **result)
+    return result

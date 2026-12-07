@@ -155,12 +155,13 @@ class InvoiceService:
 
         invoice.status = "ISSUED_INTERNAL"
 
-        # Automated posting to General Ledger
+        # Automated posting to General Ledger in same DB transaction
         await PostingService.post_invoice_issuance(
             db=db,
             tenant_id=tenant_id,
             invoice=invoice,
             user_id=user_id,
+            commit=False,
         )
 
         await db.commit()

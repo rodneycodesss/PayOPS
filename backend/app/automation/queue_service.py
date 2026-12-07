@@ -56,6 +56,14 @@ DEFAULT_TENANT_RULES: List[Dict[str, Any]] = [
         "is_enabled": True,
         "config_json": {"cron": "0 * * * *"},
     },
+    {
+        "rule_key": "eod_settlement_recon",
+        "name": "End-of-Day Settlement & Drift Check",
+        "description": "Reconciles Tuma cleared collections vs general ledger vs bank statement credits daily.",
+        "job_type": "reconciliation.eod_settlement",
+        "is_enabled": True,
+        "config_json": {"cron": "0 22 * * *"},
+    },
 ]
 
 DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
@@ -92,6 +100,15 @@ DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
         "description": "Generates daily digest of unresolved reconciliation exceptions at 08:00 EAT.",
         "job_type": "reconciliation.exception_digest",
         "cron_expression": "0 8 * * *",
+        "payload": {},
+        "is_active": True,
+    },
+    {
+        "task_key": "reconciliation_eod_settlement",
+        "name": "End-of-Day Settlement & Drift Check",
+        "description": "Compares daily Tuma settlement vs GL clearing accounts vs bank CSV credits.",
+        "job_type": "reconciliation.eod_settlement",
+        "cron_expression": "0 22 * * *",
         "payload": {},
         "is_active": True,
     },

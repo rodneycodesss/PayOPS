@@ -32,6 +32,7 @@ async def list_customers(
             (Customer.name.ilike(search_pattern))
             | (Customer.email.ilike(search_pattern))
             | (Customer.kra_pin.ilike(search_pattern))
+            | (Customer.account_number.ilike(search_pattern))
         )
 
     stmt = stmt.order_by(Customer.name.asc()).offset(offset).limit(limit)
@@ -64,6 +65,7 @@ async def create_customer(
         name=data.name.strip(),
         email=data.email.strip().lower() if data.email else None,
         phone=data.phone.strip() if data.phone else None,
+        account_number=data.account_number.strip().upper() if data.account_number else None,
         kra_pin=data.kra_pin.strip().upper() if data.kra_pin else None,
         address=data.address,
         currency=data.currency.upper(),
@@ -116,6 +118,8 @@ async def update_customer(
         customer.email = data.email.strip().lower() if data.email else None
     if data.phone is not None:
         customer.phone = data.phone.strip() if data.phone else None
+    if data.account_number is not None:
+        customer.account_number = data.account_number.strip().upper() if data.account_number else None
     if data.kra_pin is not None:
         customer.kra_pin = data.kra_pin.strip().upper() if data.kra_pin else None
     if data.address is not None:

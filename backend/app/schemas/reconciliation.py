@@ -18,6 +18,12 @@ class ReconciliationMatchResponse(BaseModel):
     bank_transaction_id: Optional[str]
     rule_applied: str
     confidence: str
+    confidence_score: Decimal = Decimal("1.0000")
+    outcome: str = "MATCHED"
+    journal_entry_id: Optional[str] = None
+    match_reasons: Optional[Dict[str, Any]] = None
+    is_late_payment: bool = False
+    time_to_match_seconds: Optional[int] = None
     matched_amount: Decimal
     currency: str
     created_at: datetime
@@ -32,6 +38,11 @@ class ReconciliationExceptionResponse(BaseModel):
     payment_id: Optional[str]
     bank_transaction_id: Optional[str]
     reason: str
+    outcome: str = "UNMATCHED"
+    suggested_invoice_id: Optional[str] = None
+    suggested_rule: Optional[str] = None
+    confidence_score: Optional[Decimal] = None
+    match_reasons: Optional[Dict[str, Any]] = None
     details: Optional[str]
     status: str
     resolution_notes: Optional[str]
@@ -40,6 +51,20 @@ class ReconciliationExceptionResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ReconciliationMetricsResponse(BaseModel):
+    tenant_id: str
+    total_settled_payments: int
+    matched_payments_count: int
+    auto_matched_count: int
+    manual_matched_count: int
+    suggested_count: int
+    open_exceptions_count: int
+    auto_match_rate_pct: float
+    avg_time_to_match_seconds: Optional[float]
+    unreconciled_bank_transactions: int
+    ledger_balanced: bool
 
 
 class ReconciliationRunResponse(BaseModel):

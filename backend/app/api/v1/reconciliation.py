@@ -1,5 +1,6 @@
+from datetime import date
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -14,6 +15,7 @@ from app.schemas.reconciliation import (
     ReconciliationRunCreate,
     ReconciliationRunResponse,
     ReconciliationMatchResponse,
+    ReconciliationMetricsResponse,
     ReconciliationExceptionResponse,
     ExceptionResolveRequest,
 )
@@ -97,21 +99,74 @@ async def list_matches(
     return res.scalars().all()
 
 
+@router.get("/metrics", response_model=ReconciliationMetricsResponse)
+async def get_reconciliation_metrics(
+    context: TenantContext = Depends(require_permission("reconciliation:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns reconciliation observability metrics: auto-match %, exception count, avg match latency."""
+    return await ReconciliationService.get_reconciliation_metrics(db=db, tenant_id=context.tenant_id)
+
+
+@router.post("/eod-settlement")
+async def trigger_eod_settlement_reconciliation(
+    target_date: Optional[date] = Query(None, description="YYYY-MM-DD (defaults to today UTC)"),
+    context: TenantContext = Depends(require_permission("reconciliation:run")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Runs end-of-day three-way settlement & drift check (Tuma vs GL vs Bank CSV)."""
+    return await ReconciliationService.run_eod_settlement_reconciliation(
+        db=db,
+        tenant_id=context.tenant_id,
+        target_date=target_date,
+        user_id=context.user_id,
+    )
+
+
 @router.get("/exceptions", response_model=List[ReconciliationExceptionResponse])
 async def list_exceptions(
-    status_filter: Optional[str] = Query("OPEN", description="OPEN, RESOLVED, DISMISSED, or ALL"),
+    status_filter: Optional[str] = Query("OPEN", description="OPEN, SUGGESTED, RESOLVED, DISMISSED, or ALL"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     context: TenantContext = Depends(require_permission("reconciliation:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Lists reconciliation exceptions in the manual review queue."""
+    """Lists reconciliation exceptions and suggested matches in the human review queue."""
     stmt = select(ReconciliationException).where(ReconciliationException.tenant_id == context.tenant_id)
-    if status_filter and status_filter.upper() != "ALL":
-        stmt = stmt.where(ReconciliationException.status == status_filter.upper())
+    if status_filter:
+        upper = status_filter.upper()
+        if upper == "SUGGESTED":
+            stmt = stmt.where(
+                ReconciliationException.status == "OPEN",
+                ReconciliationException.outcome == "SUGGESTED",
+            )
+        elif upper != "ALL":
+            stmt = stmt.where(ReconciliationException.status == upper)
     stmt = stmt.order_by(ReconciliationException.created_at.desc()).offset(offset).limit(limit)
     res = await db.execute(stmt)
     return res.scalars().all()
+
+
+@router.post("/exceptions/{exception_id}/approve-suggested", response_model=ReconciliationExceptionResponse)
+async def approve_suggested_match(
+    exception_id: str,
+    notes: Optional[str] = Body(None, embed=True),
+    context: TenantContext = Depends(require_permission("reconciliation:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """One-click approval of a SUGGESTED reconciliation match with full ledger posting and audit log."""
+    try:
+        return await ReconciliationService.resolve_exception(
+            db=db,
+            tenant_id=context.tenant_id,
+            exception_id=exception_id,
+            action="ALLOCATE_INVOICE",
+            invoice_id=None,
+            resolution_notes=(notes or "One-click approval of suggested reconciliation match")[:500],
+            user_id=context.user_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
 @router.post("/exceptions/{exception_id}/resolve", response_model=ReconciliationExceptionResponse)

@@ -1,8 +1,8 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
-from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint, Index, JSON
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, Index, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin, TenantMixin
@@ -61,13 +61,14 @@ class Payment(Base, TimestampMixin, TenantMixin):
     allocated_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"), nullable=False)
     unallocated_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0.00"), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), default="KES", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     
     # Sender details
     sender_phone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     sender_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     account_reference: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     
-    payment_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(), nullable=False)
+    payment_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     
     # Raw webhook/callback link
     webhook_event_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("webhook_events.id", ondelete="SET NULL"), nullable=True)
@@ -76,9 +77,12 @@ class Payment(Base, TimestampMixin, TenantMixin):
 
     __table_args__ = (
         UniqueConstraint("tenant_id", "provider", "provider_reference", name="uq_payments_tenant_provider_ref"),
+        CheckConstraint("amount > 0", name="ck_payments_amount_positive"),
+        CheckConstraint("allocated_amount >= 0 AND unallocated_amount >= 0", name="ck_payments_alloc_non_negative"),
         Index("ix_payments_tenant_status", "tenant_id", "status"),
         Index("ix_payments_tenant_date", "tenant_id", "payment_date"),
     )
+    __mapper_args__ = {"version_id_col": version}
 
     # Relationships
     allocations: Mapped[List["PaymentAllocation"]] = relationship("PaymentAllocation", back_populates="payment", cascade="all, delete-orphan")
