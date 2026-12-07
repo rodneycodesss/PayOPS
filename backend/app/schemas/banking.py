@@ -46,6 +46,7 @@ class BankTransactionResponse(BaseModel):
 
 class BankImportSummary(BaseModel):
     bank_account_id: str
+    bank_format_detected: Optional[str] = None
     total_rows_read: int
     rows_imported: int
     duplicates_skipped: int

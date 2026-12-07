@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -13,6 +14,7 @@ from app.services.tuma_onboarding_service import TumaOnboardingService
 from app.services.tuma_collection_service import TumaCollectionService
 
 router = APIRouter(prefix="/tuma", tags=["Tuma Automated Gateway"])
+webhook_alias_router = APIRouter(prefix="/webhooks/tuma", tags=["Tuma Webhooks"])
 
 
 # --- Schemas ---
@@ -133,6 +135,7 @@ async def initiate_stk_push(
 
 # --- Webhooks (Unguessable per-tenant token URL) ---
 
+@webhook_alias_router.post("/{webhook_token}/stk")
 @router.post("/webhooks/{webhook_token}/stk")
 async def handle_tuma_stk_webhook(
     webhook_token: str,
@@ -141,21 +144,33 @@ async def handle_tuma_stk_webhook(
 ):
     """
     Inbound asynchronous callback listener for Tuma M-PESA STK push confirmations.
-    Unguessable token in URL path resolves and authenticates the tenant.
+    Persists raw payload FIRST, verifies per-tenant token + optional HMAC signature,
+    and processes collections idempotently.
     """
     raw_body = await request.body()
-    raw_str = raw_body.decode("utf-8")
-    payload = await request.json()
+    raw_str = raw_body.decode("utf-8", errors="replace")
+    headers = dict(request.headers)
+
+    try:
+        payload = json.loads(raw_str) if raw_str.strip() else {}
+        if not isinstance(payload, dict):
+            payload = None
+    except Exception:
+        payload = None
 
     result = await TumaCollectionService.process_webhook_callback(
         db=db,
         webhook_token=webhook_token,
         payload=payload,
         raw_body_str=raw_str,
+        headers=headers,
     )
 
+    if result.get("status") == "unauthorized":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=result.get("detail"))
     if result.get("status") == "rejected":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=result.get("detail"))
+        code = status.HTTP_400_BAD_REQUEST if payload is None else status.HTTP_404_NOT_FOUND
+        raise HTTPException(status_code=code, detail=result.get("detail"))
 
     return {"status": "success", "result": result}
 

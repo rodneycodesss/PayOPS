@@ -120,18 +120,29 @@ class TumaPaymentRequest(Base, TimestampMixin, TenantMixin):
 
 class TumaWebhookEvent(Base, TimestampMixin):
     """
-    PII-minimized audit trail of inbound webhook deliveries from Tuma API.
+    Raw + PII-minimized audit trail of inbound webhook deliveries from Tuma API.
+    Raw payload & sanitized headers are persisted FIRST before downstream processing.
     """
     __tablename__ = "tuma_webhook_events"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     tenant_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True)
-    
-    # Deduplication key = SHA-256(checkout_request_id + mpesa_receipt + status)
+    webhook_event_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("webhook_events.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # Deduplication key = SHA-256(tenant_id + checkout_request_id + mpesa_receipt + status)
     dedupe_key: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    transaction_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    checkout_request_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    mpesa_receipt: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+
     raw_payload: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
-    
+    raw_body_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    headers_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+
+    # TOKEN_VERIFIED, HMAC_VERIFIED, SIGNATURE_INVALID, REJECTED
+    authenticity_status: Mapped[str] = mapped_column(String(40), default="TOKEN_VERIFIED", nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="RECEIVED", nullable=False)
+    processing_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 

@@ -13,6 +13,7 @@ from app.schemas.banking import (
     BankImportSummary,
 )
 from app.services.bank_import_service import BankImportService
+from app.automation.queue_service import JobQueueService
 
 router = APIRouter(prefix="/banking", tags=["Banking & Statement Imports"])
 
@@ -60,18 +61,22 @@ async def import_bank_statement(
     account_id: str,
     file: Optional[UploadFile] = File(None),
     csv_text: Optional[str] = Form(None),
+    bank_format: str = Form("auto"),
+    format_query: Optional[str] = Query(None, alias="format"),
     context: TenantContext = Depends(require_permission("bank:import")),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Ingests bank statement CSV with SHA-256 row hash deduplication.
-    Safely rejects malformed rows and updates running account balance.
+    Supports per-bank formats (auto, generic, equity, kcb, ncba, coop, mpesa_statement),
+    safely rejects malformed rows, updates running account balance, and enqueues
+    reconciliation when new statement rows are imported.
     """
     content = ""
     if file:
         file_bytes = await file.read()
         content = file_bytes.decode("utf-8", errors="replace")
-    elif csv_text:
+    elif csv_text is not None:
         content = csv_text
     else:
         raise HTTPException(
@@ -79,16 +84,40 @@ async def import_bank_statement(
             detail="Either a CSV file or csv_text form field must be provided",
         )
 
+    chosen_format = format_query or bank_format
     try:
         summary = await BankImportService.import_csv_statement(
             db=db,
             tenant_id=context.tenant_id,
             bank_account_id=account_id,
             csv_text=content,
+            bank_format=chosen_format,
         )
-        return summary
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        msg = str(e)
+        status_code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in msg.lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=status_code, detail=msg)
+
+    if summary.rows_imported > 0:
+        await JobQueueService.enqueue_job(
+            db=db,
+            job_type="reconciliation.run",
+            payload={"date_window_days": 7, "run_type": "BANK_CSV_IMPORT"},
+            tenant_id=context.tenant_id,
+            idempotency_key=(
+                f"recon:bank_import:{context.tenant_id}:{account_id}:"
+                f"{summary.rows_imported}:{summary.new_account_balance}"
+            ),
+            priority=40,
+            created_by=context.user_id,
+            commit=True,
+        )
+
+    return summary
 
 
 @router.get("/accounts/{account_id}/transactions", response_model=List[BankTransactionResponse])

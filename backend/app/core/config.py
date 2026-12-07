@@ -115,6 +115,22 @@ class Settings(BaseSettings):
     TUMA_ACCOUNT_ALIAS: Optional[str] = Field(default=None, description="Tuma Settlement Account Alias (optional)")
     TUMA_CALLBACK_URL: Optional[str] = Field(default=None, description="Tuma Webhook Public Callback URL")
     TUMA_IS_SANDBOX: bool = Field(default=False, description="Set to True for Sandbox/Simulated mode")
+    TUMA_WEBHOOK_SECRET: Optional[str] = Field(
+        default=None,
+        description="Optional HMAC-SHA256 signing secret used to verify Tuma inbound webhook headers"
+    )
+    TUMA_REQUIRE_WEBHOOK_SIGNATURE: bool = Field(
+        default=False,
+        description="Fail closed on Tuma webhooks missing a valid HMAC signature header"
+    )
+    TUMA_STATUS_LOOKUP_ENABLED: bool = Field(
+        default=False,
+        description="Enable live HTTP transaction status lookup polling for pending Tuma checkouts"
+    )
+    TUMA_STATUS_ENDPOINT_TEMPLATE: str = Field(
+        default="/payment/status/{checkout_request_id}",
+        description="Tuma API endpoint template for transaction status lookup"
+    )
 
     # Safaricom Daraja M-PESA Configuration (Paybill & Buy Goods Till)
     DARAJA_IS_SANDBOX: bool = Field(default=True, description="Set to True for Daraja Sandbox mode")

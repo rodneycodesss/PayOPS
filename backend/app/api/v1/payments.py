@@ -52,15 +52,16 @@ async def tuma_webhook_callback(
     Inbound asynchronous webhook callback listener for Tuma API Payment Gateway STK Push responses.
     """
     raw_body = await request.body()
-    raw_str = raw_body.decode("utf-8")
+    raw_str = raw_body.decode("utf-8", errors="replace")
     payload = await request.json()
 
-    # Process callback idempotently
+    # Process callback idempotently with raw-first storage
     payment = await PaymentService.process_tuma_callback(
         db=db,
         tenant_id=None,  # Resolved automatically from in-flight checkout request
         callback_payload=payload,
         raw_payload_str=raw_str,
+        headers=dict(request.headers),
     )
     return {
         "status": "success",
@@ -81,7 +82,7 @@ async def daraja_stk_callback(
     Handles CustomerPayBillOnline and CustomerBuyGoodsOnline callback payloads.
     """
     raw_body = await request.body()
-    raw_str = raw_body.decode("utf-8")
+    raw_str = raw_body.decode("utf-8", errors="replace")
     payload = await request.json()
 
     payment = await PaymentService.process_tuma_callback(
@@ -89,6 +90,7 @@ async def daraja_stk_callback(
         tenant_id=None,
         callback_payload=payload,
         raw_payload_str=raw_str,
+        headers=dict(request.headers),
     )
     return {
         "ResultCode": 0,
@@ -118,13 +120,14 @@ async def daraja_c2b_confirmation(
 ):
     """Safaricom Daraja C2B confirmation hook for Paybill and Till. Records payment with deduplication."""
     raw_body = await request.body()
-    raw_str = raw_body.decode("utf-8")
+    raw_str = raw_body.decode("utf-8", errors="replace")
 
     payment = await PaymentService.process_c2b_confirmation(
         db=db,
         tenant_id=context.tenant_id,
         payload=payload,
         raw_payload_str=raw_str,
+        headers=dict(request.headers),
     )
     return {
         "ResultCode": 0,

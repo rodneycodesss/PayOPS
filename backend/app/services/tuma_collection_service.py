@@ -1,34 +1,37 @@
 import hashlib
+import hmac
 import json
+import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
-from sqlalchemy import select, and_, or_, func
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.automation.registry import get_structured_logger, log_structured
 from app.core.config import settings
-from app.core.security import decrypt_secret, mask_account, mask_phone
+from app.core.security import decrypt_secret, mask_phone
 from app.integrations.tuma.gateway import TumaGateway, TumaHttpGateway
-from app.integrations.tuma.exceptions import TumaError, TumaAuthError, NotSupportedError
+from app.integrations.tuma.exceptions import TumaError, NotSupportedError
 from app.models.tenants import Tenant
-from app.models.invoices import Invoice
 from app.models.tuma import (
     TumaChildAccount,
     TumaPaymentRequest,
     TumaWebhookEvent,
     Collection,
-    IntegrationEvent,
 )
 from app.models.payments import Payment
+from app.services.audit_service import AuditService
 from app.services.posting_service import PostingService
+from app.services.webhook_ingest_service import WebhookIngestService
 from app.schemas.accounting import LedgerLineCreate
 
 
 class TumaCollectionService:
     """
-    Manages Tuma STK push collection requests, secure webhook verification,
-    idempotent settlement ingestion, reconciliation matching, and double-entry ledger posting.
+    Manages Tuma STK push collection requests, raw-first webhook verification,
+    idempotent settlement ingestion, status polling, payment sync, and ledger posting.
     """
 
     DEFAULT_TRIAL_COLLECTION_CAP = Decimal("80000.00")
@@ -75,7 +78,6 @@ class TumaCollectionService:
         if amount <= Decimal("0.00"):
             raise ValueError("Payment amount must be greater than zero.")
 
-        # 1. Enforce trial collection cap
         allowed, collected, cap = await cls.check_trial_collection_limit(db, tenant_id, amount)
         if not allowed:
             raise ValueError(
@@ -83,10 +85,8 @@ class TumaCollectionService:
                 "Please upgrade to a production subscription to continue collecting."
             )
 
-        # 2. Verify Child Account is active
         stmt = select(TumaChildAccount).where(TumaChildAccount.tenant_id == tenant_id)
-        res = await db.execute(stmt)
-        child = res.scalar_one_or_none()
+        child = (await db.execute(stmt)).scalar_one_or_none()
 
         if not child or child.status != "active":
             status_desc = child.status if child else "awaiting_settlement"
@@ -100,24 +100,19 @@ class TumaCollectionService:
 
         child_api_key = decrypt_secret(child.api_key_encrypted)
 
-        # 3. Load Tenant
         t_stmt = select(Tenant).where(Tenant.id == tenant_id)
         tenant = (await db.execute(t_stmt)).scalar_one_or_none()
         if not tenant:
             raise ValueError("Tenant not found.")
 
         gw = gateway or TumaHttpGateway()
-
-        # 4. Authenticate as child to obtain Bearer token
         child_token = await gw.authenticate_child(email=tenant.email, api_key=child_api_key)
 
-        # 5. Build secure unguessable per-tenant callback URL
         domain = getattr(settings, "DOMAIN", "payops.rodstartechdevs.co.ke").rstrip("/")
         if not domain.startswith("http"):
             domain = f"https://{domain}"
-        callback_url = f"{domain}/api/v1/webhooks/tuma/{child.webhook_token}/stk"
+        callback_url = f"{domain}/api/v1/tuma/webhooks/{child.webhook_token}/stk"
 
-        # 6. Dispatch STK Push via Tuma
         clean_phone = TumaHttpGateway.format_phone(phone)
         desc = description or f"Payment for {reference}"
         resp = await gw.initiate_stk_push(
@@ -131,7 +126,6 @@ class TumaCollectionService:
         checkout_id = resp.get("checkout_request_id") or f"ws_CO_{int(datetime.now().timestamp())}_{clean_phone[-4:]}"
         merchant_id = resp.get("merchant_request_id")
 
-        # 7. Record initiated payment request
         pay_req = TumaPaymentRequest(
             tenant_id=tenant_id,
             checkout_request_id=checkout_id,
@@ -147,91 +141,276 @@ class TumaCollectionService:
         await db.refresh(pay_req)
         return pay_req
 
+    @staticmethod
+    def _extract_tuma_fields(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalizes recorded Tuma native payloads and Daraja STK callback envelopes."""
+        if "Body" in payload and "stkCallback" in payload.get("Body", {}):
+            stk = payload["Body"]["stkCallback"]
+            checkout_id = stk.get("CheckoutRequestID")
+            result_code = stk.get("ResultCode")
+            result_desc = stk.get("ResultDesc") or ""
+            receipt = None
+            amount = None
+            phone = None
+            for item in stk.get("CallbackMetadata", {}).get("Item", []):
+                name = item.get("Name")
+                val = item.get("Value")
+                if name == "MpesaReceiptNumber":
+                    receipt = str(val).strip()
+                elif name == "Amount" and val is not None:
+                    amount = Decimal(str(val))
+                elif name == "PhoneNumber" and val is not None:
+                    phone = str(val).strip()
+            raw_status = "completed" if result_code == 0 else ("cancelled" if result_code == 1032 else ("timed_out" if result_code == 1037 else "failed"))
+            return {
+                "checkout_request_id": checkout_id,
+                "transaction_id": receipt or checkout_id,
+                "mpesa_receipt_number": receipt or "",
+                "raw_status": raw_status,
+                "result_code": result_code,
+                "result_desc": result_desc,
+                "amount": amount,
+                "phone": phone,
+            }
+
+        inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        checkout_id = inner.get("checkout_request_id") or inner.get("CheckoutRequestID")
+        receipt = (
+            inner.get("mpesa_receipt_number")
+            or inner.get("receipt_number")
+            or inner.get("MpesaReceiptNumber")
+            or ""
+        )
+        raw_status = str(inner.get("status", "")).lower().strip()
+        result_code = inner.get("result_code") if inner.get("result_code") is not None else inner.get("ResultCode")
+        result_desc = inner.get("result_desc") or inner.get("ResultDesc") or inner.get("message") or ""
+        raw_amount = inner.get("amount")
+        amount = Decimal(str(raw_amount)) if raw_amount is not None else None
+        phone = inner.get("phone") or inner.get("phone_number")
+        tx_id = inner.get("transaction_id") or inner.get("id") or receipt or checkout_id
+        return {
+            "checkout_request_id": checkout_id,
+            "transaction_id": str(tx_id) if tx_id else None,
+            "mpesa_receipt_number": str(receipt).strip() if receipt else "",
+            "raw_status": raw_status,
+            "result_code": result_code,
+            "result_desc": result_desc,
+            "amount": amount,
+            "phone": str(phone).strip() if phone else None,
+        }
+
+    @staticmethod
+    def _minimize_payload_for_audit(payload: Dict[str, Any]) -> Dict[str, Any]:
+        minimized = dict(payload)
+        if "phone" in minimized and minimized["phone"]:
+            minimized["phone"] = mask_phone(str(minimized["phone"]))
+        if "customer_name" in minimized and minimized["customer_name"]:
+            minimized["customer_name"] = "••••••••"
+        return minimized
+
+    @classmethod
+    async def _upsert_reconcilable_payment(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        payment_req: TumaPaymentRequest,
+        coll_ref: str,
+        raw_phone: Optional[str],
+        raw_webhook_id: Optional[str],
+    ) -> Tuple[Payment, bool]:
+        """
+        Synchronizes settled Tuma collection into the normalized `payments` table
+        for ReconciliationService consumption without creating duplicates.
+        """
+        stmt = select(Payment).where(
+            Payment.tenant_id == tenant_id,
+            Payment.provider.in_(["TUMA", "TUMA_MPESA"]),
+            Payment.provider_reference == coll_ref,
+        )
+        existing = (await db.execute(stmt)).scalar_one_or_none()
+        if existing:
+            return existing, False
+
+        payment = Payment(
+            tenant_id=tenant_id,
+            provider="TUMA_MPESA",
+            provider_reference=coll_ref,
+            checkout_request_id=payment_req.checkout_request_id,
+            status="SUCCEEDED",
+            amount=payment_req.amount,
+            allocated_amount=Decimal("0.00"),
+            unallocated_amount=payment_req.amount,
+            currency="KES",
+            sender_phone=raw_phone or payment_req.phone_masked,
+            account_reference=payment_req.reference,
+            webhook_event_id=raw_webhook_id,
+            metadata_json={
+                "source": "tuma_stk",
+                "tuma_payment_request_id": payment_req.id,
+                "invoice_id": payment_req.invoice_id,
+            },
+        )
+        db.add(payment)
+        await db.flush()
+        return payment, True
+
     @classmethod
     async def process_webhook_callback(
         cls,
         db: AsyncSession,
         webhook_token: str,
-        payload: Dict[str, Any],
+        payload: Optional[Dict[str, Any]],
         raw_body_str: str,
+        headers: Optional[Dict[str, Any]] = None,
+        source_channel: str = "TUMA_WEBHOOK",
+        skip_hmac: bool = False,
     ) -> Dict[str, Any]:
         """
-        Processes inbound STK push callback with URL token resolution, request validation,
-        and double-entry ledger posting.
+        Processes inbound STK push callback or status poll result:
+        1. Persists raw payload + sanitized headers FIRST in webhook_events.
+        2. Verifies per-tenant token and optional HMAC signature.
+        3. Enforces transaction/receipt idempotency before state transitions.
+        4. Updates TumaPaymentRequest, Collection, Payment, balanced Ledger, and enqueues reconciliation.
         """
-        # 1. Resolve tenant via unguessable webhook token
+        raw_event = await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="TUMA",
+            event_type=source_channel,
+            raw_body_str=raw_body_str or json.dumps(payload or {}),
+            headers=headers,
+            payload=payload,
+            tenant_id=None,
+            commit=True,
+        )
+
+        # 1. Verify per-tenant webhook token (constant-time comparison against active record)
         child_stmt = select(TumaChildAccount).where(TumaChildAccount.webhook_token == webhook_token)
         child = (await db.execute(child_stmt)).scalar_one_or_none()
-        if not child:
-            return {"status": "rejected", "detail": "Unknown or invalid webhook token."}
+        if not child or not hmac.compare_digest(child.webhook_token, webhook_token):
+            raw_event.processing_error = "Unknown or invalid webhook token"
+            await db.commit()
+            return {"status": "rejected", "detail": "Unknown or invalid webhook token.", "webhook_event_id": raw_event.id}
 
         tenant_id = child.tenant_id
+        raw_event.tenant_id = tenant_id
 
-        # 2. Extract and validate fields
-        checkout_id = payload.get("checkout_request_id")
-        if not checkout_id:
-            return {"status": "rejected", "detail": "Missing checkout_request_id."}
-
-        # 3. Match against stored request created by PayOps for this tenant
-        req_stmt = (
-            select(TumaPaymentRequest)
-            .where(
-                TumaPaymentRequest.tenant_id == tenant_id,
-                TumaPaymentRequest.checkout_request_id == checkout_id,
+        # 2. Verify HMAC signature if configured / required
+        if not skip_hmac:
+            raw_bytes = (raw_body_str or "{}").encode("utf-8")
+            sig_ok, auth_status = WebhookIngestService.verify_hmac_signature(
+                raw_body=raw_bytes,
+                headers=headers,
+                secret=settings.TUMA_WEBHOOK_SECRET,
+                require_signature=settings.TUMA_REQUIRE_WEBHOOK_SIGNATURE,
             )
-        )
-        req_res = await db.execute(req_stmt)
-        payment_req = req_res.scalar_one_or_none()
+            if not sig_ok:
+                raw_event.processing_error = f"Webhook authenticity check failed: {auth_status}"
+                await AuditService.log_event(
+                    db=db,
+                    action="WEBHOOK_SIGNATURE_INVALID",
+                    resource_type="tuma_webhook",
+                    resource_id=raw_event.id,
+                    tenant_id=tenant_id,
+                    actor_email="tuma_webhook_ingress",
+                    details={"authenticity_status": auth_status},
+                )
+                await db.commit()
+                return {
+                    "status": "unauthorized",
+                    "detail": f"Webhook signature verification failed ({auth_status}).",
+                    "webhook_event_id": raw_event.id,
+                }
+        else:
+            auth_status = "POLL_VERIFIED"
 
-        # 4. Check Idempotency by deduplication key
-        mpesa_receipt = payload.get("mpesa_receipt_number") or ""
-        raw_status = str(payload.get("status", "")).lower()
-        dedupe_raw = f"{checkout_id}:{mpesa_receipt}:{raw_status}"
+        if payload is None:
+            raw_event.processing_error = "Malformed or empty JSON payload"
+            await db.commit()
+            return {"status": "rejected", "detail": "Invalid JSON payload.", "webhook_event_id": raw_event.id}
+
+        # 3. Extract normalized transaction fields
+        parsed = cls._extract_tuma_fields(payload)
+        checkout_id = parsed["checkout_request_id"]
+        if not checkout_id:
+            raw_event.processing_error = "Missing checkout_request_id"
+            await db.commit()
+            return {"status": "rejected", "detail": "Missing checkout_request_id.", "webhook_event_id": raw_event.id}
+
+        mpesa_receipt = parsed["mpesa_receipt_number"]
+        raw_status = parsed["raw_status"]
+        tx_id = parsed["transaction_id"]
+
+        # Skip finalization if polling returned an ongoing pending status
+        if source_channel == "TUMA_STATUS_POLL" and raw_status in ("pending", "initiated", "processing") and parsed["result_code"] is None:
+            raw_event.processed = True
+            await db.commit()
+            return {"status": "still_pending", "checkout_request_id": checkout_id}
+
+        # 4. Transaction deduplication (tenant + checkout + receipt + status)
+        dedupe_raw = f"{tenant_id}:{checkout_id}:{mpesa_receipt}:{raw_status}"
         dedupe_key = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()
 
-        existing_evt_stmt = select(TumaWebhookEvent).where(TumaWebhookEvent.dedupe_key == dedupe_key)
-        existing_evt = (await db.execute(existing_evt_stmt)).scalar_one_or_none()
+        existing_evt = (
+            await db.execute(select(TumaWebhookEvent).where(TumaWebhookEvent.dedupe_key == dedupe_key))
+        ).scalar_one_or_none()
         if existing_evt:
-            return {"status": "duplicate_skipped", "detail": "Webhook event already processed."}
+            raw_event.processed = True
+            await db.commit()
+            return {"status": "duplicate_skipped", "detail": "Webhook event already processed.", "webhook_event_id": raw_event.id}
 
-        # 5. Minimize PII for storage
-        minimized_payload = dict(payload)
-        if "phone" in minimized_payload:
-            minimized_payload["phone"] = mask_phone(str(minimized_payload["phone"]))
-        if "customer_name" in minimized_payload:
-            minimized_payload["customer_name"] = "••••••••"
-
-        webhook_event = TumaWebhookEvent(
+        tuma_evt = TumaWebhookEvent(
             tenant_id=tenant_id,
+            webhook_event_id=raw_event.id,
             dedupe_key=dedupe_key,
-            raw_payload=minimized_payload,
+            transaction_id=tx_id,
+            checkout_request_id=checkout_id,
+            mpesa_receipt=mpesa_receipt or None,
+            raw_payload=cls._minimize_payload_for_audit(payload),
+            raw_body_text=raw_body_str,
+            headers_json=WebhookIngestService.sanitize_headers(headers),
+            authenticity_status=auth_status,
             status="RECEIVED",
         )
-        db.add(webhook_event)
+        db.add(tuma_evt)
         await db.commit()
 
+        # 5. Match against initiated STK payment request for this tenant
+        req_stmt = select(TumaPaymentRequest).where(
+            TumaPaymentRequest.tenant_id == tenant_id,
+            TumaPaymentRequest.checkout_request_id == checkout_id,
+        )
+        payment_req = (await db.execute(req_stmt)).scalar_one_or_none()
         if not payment_req:
-            # Quarantine: checkout_request_id does not belong to any initiated request
-            webhook_event.status = "QUARANTINED"
+            tuma_evt.status = "QUARANTINED"
+            tuma_evt.processing_error = f"Unmatched checkout_request_id: {checkout_id}"
+            raw_event.processing_error = tuma_evt.processing_error
             await db.commit()
-            return {"status": "quarantined", "detail": "Unmatched checkout_request_id."}
+            return {"status": "quarantined", "detail": "Unmatched checkout_request_id.", "webhook_event_id": raw_event.id}
 
-        # 6. Evaluate Result
-        result_code = payload.get("result_code")
-        result_desc = payload.get("result_desc") or ""
+        # Prevent overwriting an already settled payment on out-of-order callbacks
+        if payment_req.status == "SUCCEEDED":
+            tuma_evt.status = "DUPLICATE_IGNORED"
+            tuma_evt.processed_at = datetime.now(timezone.utc)
+            raw_event.processed = True
+            await db.commit()
+            return {"status": "duplicate_skipped", "detail": "Transaction already settled SUCCEEDED.", "webhook_event_id": raw_event.id}
 
-        if raw_status in ("completed", "success") or result_code == 0:
+        # 6. Apply state machine transitions
+        result_code = parsed["result_code"]
+        result_desc = parsed["result_desc"]
+        payment_id: Optional[str] = None
+
+        if raw_status in ("completed", "success", "succeeded") or result_code == 0:
             payment_req.status = "SUCCEEDED"
             payment_req.result_code = 0
             payment_req.result_desc = result_desc or "Payment processed successfully"
-            payment_req.mpesa_receipt = str(mpesa_receipt).strip() if mpesa_receipt else None
+            payment_req.mpesa_receipt = mpesa_receipt or payment_req.mpesa_receipt
             payment_req.completed_at = datetime.now(timezone.utc)
 
-            # Record in collections
             coll_ref = mpesa_receipt or checkout_id
-            coll_stmt = (
-                select(Collection)
-                .where(Collection.tenant_id == tenant_id, Collection.source_transaction_id == coll_ref)
+            coll_stmt = select(Collection).where(
+                Collection.tenant_id == tenant_id,
+                Collection.source_transaction_id == coll_ref,
             )
             existing_coll = (await db.execute(coll_stmt)).scalar_one_or_none()
 
@@ -250,18 +429,17 @@ class TumaCollectionService:
                 db.add(collection)
                 await db.flush()
 
-                # Post to General Ledger via double-entry PostingService
                 try:
                     entry_date = datetime.now(timezone.utc).date()
                     lines = [
                         LedgerLineCreate(
-                            account_code="1010",  # M-PESA Clearing
+                            account_code="1010",
                             entry_type="DEBIT",
                             amount=payment_req.amount,
                             description=f"Tuma M-PESA collection {coll_ref}",
                         ),
                         LedgerLineCreate(
-                            account_code="1200",  # Accounts Receivable
+                            account_code="1200",
                             entry_type="CREDIT",
                             amount=payment_req.amount,
                             description=f"Payment received for {payment_req.reference}",
@@ -277,9 +455,25 @@ class TumaCollectionService:
                         lines=lines,
                     )
                     collection.ledger_entry_id = journal_entry.id
-                except Exception:
-                    # Posting failure must never swallow confirmed receipt
-                    pass
+                except Exception as exc:
+                    tuma_evt.processing_error = f"Ledger posting warning: {exc}"
+
+            synced_payment, _ = await cls._upsert_reconcilable_payment(
+                db=db,
+                tenant_id=tenant_id,
+                payment_req=payment_req,
+                coll_ref=coll_ref,
+                raw_phone=parsed["phone"],
+                raw_webhook_id=raw_event.id,
+            )
+            payment_id = synced_payment.id
+            await WebhookIngestService.enqueue_reconciliation_for_payment(
+                db=db,
+                tenant_id=tenant_id,
+                payment_id=synced_payment.id,
+                source=source_channel,
+                commit=False,
+            )
 
         elif result_code == 1032 or raw_status in ("cancelled", "canceled"):
             payment_req.status = "CANCELLED"
@@ -297,14 +491,17 @@ class TumaCollectionService:
             payment_req.result_desc = result_desc or "Payment request failed"
             payment_req.completed_at = datetime.now(timezone.utc)
 
-        webhook_event.status = "PROCESSED"
-        webhook_event.processed_at = datetime.now(timezone.utc)
+        tuma_evt.status = "PROCESSED"
+        tuma_evt.processed_at = datetime.now(timezone.utc)
+        raw_event.processed = True
         await db.commit()
 
         return {
             "status": "processed",
             "payment_status": payment_req.status,
             "checkout_request_id": checkout_id,
+            "payment_id": payment_id,
+            "webhook_event_id": raw_event.id,
         }
 
     @classmethod
@@ -317,15 +514,11 @@ class TumaCollectionService:
         into AWAITING_CONFIRMATION status (never marks failed or paid by guesswork).
         """
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=timeout_minutes)
-        stmt = (
-            select(TumaPaymentRequest)
-            .where(
-                TumaPaymentRequest.status == "INITIATED",
-                TumaPaymentRequest.created_at < cutoff,
-            )
+        stmt = select(TumaPaymentRequest).where(
+            TumaPaymentRequest.status == "INITIATED",
+            TumaPaymentRequest.created_at < cutoff,
         )
-        res = await db.execute(stmt)
-        pending_reqs = list(res.scalars().all())
+        pending_reqs = list((await db.execute(stmt)).scalars().all())
 
         for req in pending_reqs:
             req.status = "AWAITING_CONFIRMATION"
@@ -334,3 +527,138 @@ class TumaCollectionService:
         if pending_reqs:
             await db.commit()
         return len(pending_reqs)
+
+    @classmethod
+    async def poll_pending_transactions(
+        cls,
+        db: AsyncSession,
+        min_age_seconds: int = 60,
+        max_age_hours: int = 24,
+        tenant_id: Optional[str] = None,
+        gateway: Optional[TumaGateway] = None,
+    ) -> Dict[str, Any]:
+        """
+        Polls Tuma transaction-status lookup for pending/missing-webhook STK requests
+        (INITIATED / AWAITING_CONFIRMATION), routing confirmed responses through the
+        exact same idempotent callback processor. Handles NotSupportedError safely.
+        """
+        now_utc = datetime.now(timezone.utc)
+        upper_cutoff = now_utc - timedelta(seconds=max(0, min_age_seconds))
+        lower_cutoff = now_utc - timedelta(hours=max(1, max_age_hours))
+
+        stmt = select(TumaPaymentRequest).where(
+            TumaPaymentRequest.status.in_(["INITIATED", "AWAITING_CONFIRMATION"]),
+            TumaPaymentRequest.created_at <= upper_cutoff,
+            TumaPaymentRequest.created_at >= lower_cutoff,
+        )
+        if tenant_id:
+            stmt = stmt.where(TumaPaymentRequest.tenant_id == tenant_id)
+        stmt = stmt.order_by(TumaPaymentRequest.created_at.asc()).limit(50)
+
+        pending_reqs = list((await db.execute(stmt)).scalars().all())
+        gw = gateway or TumaHttpGateway()
+        logger = get_structured_logger()
+
+        summary: Dict[str, Any] = {
+            "checked": len(pending_reqs),
+            "updated": 0,
+            "succeeded": 0,
+            "failed_or_cancelled": 0,
+            "still_pending": 0,
+            "unsupported_skipped": 0,
+            "errors": 0,
+        }
+        if not pending_reqs:
+            return summary
+
+        if isinstance(gw, TumaHttpGateway) and not settings.TUMA_STATUS_LOOKUP_ENABLED:
+            summary["unsupported_skipped"] = len(pending_reqs)
+            log_structured(
+                logger,
+                logging.INFO,
+                "tuma_status_poll_disabled",
+                pending_count=len(pending_reqs),
+            )
+            return summary
+
+        tenant_ids = {r.tenant_id for r in pending_reqs}
+        children = {
+            c.tenant_id: c
+            for c in (
+                await db.execute(
+                    select(TumaChildAccount).where(TumaChildAccount.tenant_id.in_(tenant_ids))
+                )
+            ).scalars().all()
+        }
+        tenants = {
+            t.id: t
+            for t in (
+                await db.execute(select(Tenant).where(Tenant.id.in_(tenant_ids)))
+            ).scalars().all()
+        }
+
+        token_cache: Dict[str, str] = {}
+
+        for req in pending_reqs:
+            child = children.get(req.tenant_id)
+            tenant = tenants.get(req.tenant_id)
+            if not child or not tenant or not child.api_key_encrypted:
+                summary["errors"] += 1
+                continue
+
+            try:
+                child_token = token_cache.get(req.tenant_id)
+                if not child_token:
+                    api_key = decrypt_secret(child.api_key_encrypted)
+                    child_token = await gw.authenticate_child(email=tenant.email, api_key=api_key)
+                    token_cache[req.tenant_id] = child_token
+
+                status_payload = await gw.get_transaction_status(child_token, req.checkout_request_id)
+                res = await cls.process_webhook_callback(
+                    db=db,
+                    webhook_token=child.webhook_token,
+                    payload=status_payload,
+                    raw_body_str=json.dumps(status_payload),
+                    headers={"x-poll-source": "tuma-status-poller"},
+                    source_channel="TUMA_STATUS_POLL",
+                    skip_hmac=True,
+                )
+                if res.get("status") == "still_pending":
+                    summary["still_pending"] += 1
+                elif res.get("status") == "processed":
+                    summary["updated"] += 1
+                    if res.get("payment_status") == "SUCCEEDED":
+                        summary["succeeded"] += 1
+                    else:
+                        summary["failed_or_cancelled"] += 1
+            except NotSupportedError:
+                summary["unsupported_skipped"] += 1
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "tuma_status_poll_unsupported",
+                    checkout_request_id=req.checkout_request_id,
+                    tenant_id=req.tenant_id,
+                )
+            except TumaError as exc:
+                summary["errors"] += 1
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "tuma_status_poll_error",
+                    checkout_request_id=req.checkout_request_id,
+                    tenant_id=req.tenant_id,
+                    error=str(exc),
+                )
+            except Exception as exc:
+                summary["errors"] += 1
+                log_structured(
+                    logger,
+                    logging.ERROR,
+                    "tuma_status_poll_unexpected_error",
+                    checkout_request_id=req.checkout_request_id,
+                    tenant_id=req.tenant_id,
+                    error=str(exc),
+                )
+
+        return summary

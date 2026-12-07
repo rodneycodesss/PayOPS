@@ -11,6 +11,7 @@ from app.integrations.daraja.client import DarajaClient
 from app.integrations.tuma.client import TumaClient
 from app.models.payments import Payment, PaymentProvider
 from app.models.webhook import WebhookEvent
+from app.services.webhook_ingest_service import WebhookIngestService
 from app.schemas.payments import (
     StkPushRequest,
     StkPushResponse,
@@ -265,12 +266,25 @@ class PaymentService:
         tenant_id: Optional[str],
         callback_payload: Dict[str, Any],
         raw_payload_str: str,
+        headers: Optional[Dict[str, Any]] = None,
     ) -> Payment:
         """
-        Processes inbound STK Push callback with fail-safe idempotency.
+        Processes inbound STK Push callback with fail-safe raw storage first and idempotency.
         Supports both native Tuma API callback payload and legacy M-PESA envelope.
         Transitions state to SUCCEEDED, CANCELLED, FAILED, or TIMED_OUT.
         """
+        # 1. Persist raw WebhookEvent FIRST before any state mutation
+        event = await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="TUMA",
+            event_type="STK_CALLBACK",
+            raw_body_str=raw_payload_str,
+            headers=headers,
+            payload=callback_payload,
+            tenant_id=tenant_id,
+            commit=True,
+        )
+
         # Detect format: Tuma native vs Daraja envelope
         checkout_id = None
         result_code = None
@@ -322,18 +336,6 @@ class PaymentService:
                 amount = Decimal(str(callback_payload["amount"]))
             phone_number = callback_payload.get("phone") or callback_payload.get("phone_number")
 
-        # 1. Log WebhookEvent record
-        event = WebhookEvent(
-            tenant_id=tenant_id,
-            provider="TUMA",
-            event_type="STK_CALLBACK",
-            payload=callback_payload,
-            raw_payload=raw_payload_str,
-            processed=True,
-        )
-        db.add(event)
-        await db.commit()
-
         # 2. Check Idempotency by receipt number if present
         if receipt_number:
             existing_receipt_stmt = (
@@ -348,7 +350,9 @@ class PaymentService:
             existing_res = await db.execute(existing_receipt_stmt)
             existing_payment = existing_res.scalar_one_or_none()
             if existing_payment:
-                # Idempotent: payment already recorded and confirmed!
+                event.tenant_id = existing_payment.tenant_id
+                event.processed = True
+                await db.commit()
                 return existing_payment
 
         # 3. Find existing in-flight payment record by checkout_request_id
@@ -361,7 +365,6 @@ class PaymentService:
             payment = res.scalar_one_or_none()
 
         if not payment:
-            # Payment record was not pre-initiated, construct new one
             resolved_tenant = tenant_id or "default_tenant"
             payment = Payment(
                 tenant_id=resolved_tenant,
@@ -400,6 +403,19 @@ class PaymentService:
             "callback_received_at": datetime.now(timezone.utc).isoformat(),
         }
 
+        await db.flush()
+        event.tenant_id = payment.tenant_id
+        event.processed = True
+
+        if payment.status == "SUCCEEDED" and payment.tenant_id != "default_tenant":
+            await WebhookIngestService.enqueue_reconciliation_for_payment(
+                db=db,
+                tenant_id=payment.tenant_id,
+                payment_id=payment.id,
+                source="STK_CALLBACK",
+                commit=False,
+            )
+
         await db.commit()
         await db.refresh(payment)
         return payment
@@ -414,11 +430,24 @@ class PaymentService:
         tenant_id: str,
         payload: C2BValidationConfirmationPayload,
         raw_payload_str: str,
+        headers: Optional[Dict[str, Any]] = None,
     ) -> Payment:
         """
-        Processes inbound C2B / Paybill / Till confirmation with deduplication.
+        Processes inbound C2B / Paybill / Till confirmation with raw-first capture & deduplication.
         """
-        # 1. Idempotency Check: TransID is unique per payment
+        # 1. Store raw Webhook Event FIRST
+        event = await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="DARAJA",
+            event_type="C2B_CONFIRMATION",
+            raw_body_str=raw_payload_str,
+            headers=headers,
+            payload=payload.model_dump(mode="json"),
+            tenant_id=tenant_id,
+            commit=True,
+        )
+
+        # 2. Idempotency Check: TransID is unique per payment
         stmt = (
             select(Payment)
             .where(
@@ -430,19 +459,9 @@ class PaymentService:
         res = await db.execute(stmt)
         existing = res.scalar_one_or_none()
         if existing:
+            event.processed = True
+            await db.commit()
             return existing
-
-        # 2. Store Webhook Event
-        event = WebhookEvent(
-            tenant_id=tenant_id,
-            provider="DARAJA",
-            event_type="C2B_CONFIRMATION",
-            payload=payload.model_dump(mode="json"),
-            raw_payload=raw_payload_str,
-            processed=True,
-        )
-        db.add(event)
-        await db.commit()
 
         # 3. Create confirmed Payment record
         sender_name_parts = [p for p in (payload.FirstName, payload.MiddleName, payload.LastName) if p]
@@ -469,6 +488,15 @@ class PaymentService:
             },
         )
         db.add(payment)
+        await db.flush()
+        event.processed = True
+        await WebhookIngestService.enqueue_reconciliation_for_payment(
+            db=db,
+            tenant_id=tenant_id,
+            payment_id=payment.id,
+            source="DARAJA_C2B",
+            commit=False,
+        )
         await db.commit()
         await db.refresh(payment)
         return payment

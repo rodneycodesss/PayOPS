@@ -1,14 +1,22 @@
 import csv
 import hashlib
 import io
-from datetime import datetime, date
-from decimal import Decimal, InvalidOperation
+from datetime import date
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.banking import BankAccount, BankTransaction
 from app.schemas.banking import BankImportSummary
+from app.services.bank_csv_parsers import (
+    BANK_CSV_PROFILES,
+    detect_bank_format,
+    find_csv_header_index,
+    normalize_bank_format_name,
+    parse_bank_csv_row,
+    parse_flexible_statement_date,
+)
 
 
 class BankImportService:
@@ -33,22 +41,7 @@ class BankImportService:
     @classmethod
     def _parse_date(cls, date_str: str) -> Optional[date]:
         """Tries multiple date formats common in Kenyan bank statements."""
-        date_str = date_str.strip()
-        formats = [
-            "%Y-%m-%d",
-            "%d/%m/%Y",
-            "%d-%m-%Y",
-            "%m/%d/%Y",
-            "%Y/%m/%d",
-            "%d %b %Y",
-            "%d %B %Y",
-        ]
-        for fmt in formats:
-            try:
-                return datetime.strptime(date_str, fmt).date()
-            except ValueError:
-                continue
-        return None
+        return parse_flexible_statement_date(date_str)
 
     @classmethod
     async def import_csv_statement(
@@ -57,12 +50,15 @@ class BankImportService:
         tenant_id: str,
         bank_account_id: str,
         csv_text: str,
+        bank_format: str = "auto",
     ) -> BankImportSummary:
         """
-        Processes bank statement CSV content line-by-line.
+        Processes bank statement CSV content line-by-line using per-bank column profiles.
         Safely captures malformed rows without failing the entire file,
         and prevents duplicate transactions via row hash.
         """
+        requested_format = normalize_bank_format_name(bank_format)
+
         # 1. Verify Bank Account exists and belongs to tenant
         stmt = (
             select(BankAccount)
@@ -76,9 +72,21 @@ class BankImportService:
         if not account:
             raise ValueError(f"Bank account {bank_account_id} not found for this tenant")
 
-        # 2. Parse CSV
-        reader = csv.reader(io.StringIO(csv_text.strip()))
-        headers = None
+        # 2. Parse CSV and locate header row (handles optional M-Pesa/bank metadata preamble)
+        all_rows = list(csv.reader(io.StringIO(csv_text.strip()))) if csv_text and csv_text.strip() else []
+        headers: Optional[List[str]] = None
+        data_start_idx = 0
+        resolved_format = "generic" if requested_format == "auto" else requested_format
+
+        if all_rows:
+            header_idx = find_csv_header_index(all_rows)
+            raw_headers = all_rows[header_idx]
+            if raw_headers and any(cell.strip() for cell in raw_headers):
+                headers = [h.strip().lower().lstrip("\ufeff") for h in raw_headers]
+                resolved_format = detect_bank_format(headers) if requested_format == "auto" else requested_format
+                data_start_idx = header_idx + 1
+
+        profile = BANK_CSV_PROFILES[resolved_format]
         total_rows = 0
         rows_imported = 0
         duplicates_skipped = 0
@@ -96,114 +104,76 @@ class BankImportService:
         hash_res = await db.execute(existing_hashes_stmt)
         existing_hashes = set(hash_res.scalars().all())
 
-        for line_num, row in enumerate(reader, start=1):
-            if not row or not any(field.strip() for field in row):
-                continue
+        if headers is not None:
+            for offset, row in enumerate(all_rows[data_start_idx:], start=data_start_idx + 1):
+                if not row or not any(field.strip() for field in row):
+                    continue
 
-            # First non-empty row is header
-            if headers is None:
-                headers = [h.strip().lower() for h in row]
-                continue
+                total_rows += 1
+                raw_line_str = ",".join(row)
+                row_dict = {
+                    headers[idx]: col_val.strip()
+                    for idx, col_val in enumerate(row)
+                    if idx < len(headers)
+                }
 
-            total_rows += 1
-            raw_line_str = ",".join(row)
+                try:
+                    parsed = parse_bank_csv_row(row=row, row_dict=row_dict, profile=profile)
+                except ValueError as exc:
+                    reason = str(exc)
+                    lowered = reason.lower()
+                    field_name = "row"
+                    if "date" in lowered:
+                        field_name = "date"
+                    elif "reference" in lowered:
+                        field_name = "reference"
+                    elif "amount" in lowered:
+                        field_name = "amount"
+                    errors.append({
+                        "line": offset,
+                        "field": field_name,
+                        "value": raw_line_str[:120],
+                        "reason": f"{reason} on line {offset}",
+                    })
+                    continue
 
-            # Map columns by name or fallback to index
-            row_dict = {}
-            for idx, col_val in enumerate(row):
-                if idx < len(headers):
-                    row_dict[headers[idx]] = col_val.strip()
+                if parsed.skip_reason:
+                    continue
 
-            # Identify fields
-            date_raw = row_dict.get("date") or (row[0] if len(row) > 0 else "")
-            ref_raw = row_dict.get("reference") or row_dict.get("ref") or (row[1] if len(row) > 1 else "")
-            desc_raw = row_dict.get("description") or row_dict.get("particulars") or (row[2] if len(row) > 2 else "")
-            amount_raw = row_dict.get("amount") or (row[3] if len(row) > 3 else "")
-            type_raw = row_dict.get("type") or (row[4] if len(row) > 4 else "")
+                row_hash = cls.compute_row_hash(
+                    bank_account_id=bank_account_id,
+                    tx_date=parsed.tx_date,
+                    reference=parsed.reference,
+                    amount=parsed.amount,
+                    tx_type=parsed.tx_type,
+                )
 
-            # Validation 1: Date
-            tx_date = cls._parse_date(date_raw)
-            if not tx_date:
-                errors.append({
-                    "line": line_num,
-                    "field": "date",
-                    "value": date_raw,
-                    "reason": f"Invalid date format on line {line_num}: '{date_raw}'",
-                })
-                continue
+                if row_hash in existing_hashes:
+                    duplicates_skipped += 1
+                    continue
 
-            # Validation 2: Reference
-            reference = ref_raw.strip()
-            if not reference:
-                errors.append({
-                    "line": line_num,
-                    "field": "reference",
-                    "value": ref_raw,
-                    "reason": f"Missing transaction reference on line {line_num}",
-                })
-                continue
+                tx = BankTransaction(
+                    tenant_id=tenant_id,
+                    bank_account_id=bank_account_id,
+                    transaction_date=parsed.tx_date,
+                    reference=parsed.reference,
+                    description=parsed.description,
+                    transaction_type=parsed.tx_type,
+                    amount=parsed.amount,
+                    currency=account.currency,
+                    balance_after=parsed.balance_after,
+                    row_hash=row_hash,
+                    raw_row_data=raw_line_str,
+                    is_reconciled=False,
+                )
+                db.add(tx)
+                existing_hashes.add(row_hash)
+                rows_imported += 1
 
-            # Validation 3: Amount
-            clean_amt = amount_raw.replace(",", "").replace("KES", "").replace("$", "").strip()
-            try:
-                amount = Decimal(clean_amt)
-                if amount <= 0:
-                    raise InvalidOperation()
-            except (InvalidOperation, ValueError):
-                errors.append({
-                    "line": line_num,
-                    "field": "amount",
-                    "value": amount_raw,
-                    "reason": f"Invalid numerical amount on line {line_num}: '{amount_raw}'",
-                })
-                continue
-
-            # Validation 4: Type (CREDIT or DEBIT)
-            type_normalized = type_raw.upper().strip()
-            if "CR" in type_normalized or "DEPOSIT" in type_normalized or type_normalized == "CREDIT":
-                tx_type = "CREDIT"
-            elif "DR" in type_normalized or "WITHDRAWAL" in type_normalized or type_normalized == "DEBIT":
-                tx_type = "DEBIT"
-            else:
-                # Default to CREDIT if not specified or assume positive is credit
-                tx_type = "CREDIT"
-
-            # Compute row hash
-            row_hash = cls.compute_row_hash(
-                bank_account_id=bank_account_id,
-                tx_date=tx_date,
-                reference=reference,
-                amount=amount,
-                tx_type=tx_type,
-            )
-
-            # Deduplication Check
-            if row_hash in existing_hashes:
-                duplicates_skipped += 1
-                continue
-
-            # Record new transaction
-            tx = BankTransaction(
-                tenant_id=tenant_id,
-                bank_account_id=bank_account_id,
-                transaction_date=tx_date,
-                reference=reference,
-                description=desc_raw or "Bank Transaction",
-                transaction_type=tx_type,
-                amount=amount,
-                currency=account.currency,
-                row_hash=row_hash,
-                raw_row_data=raw_line_str,
-                is_reconciled=False,
-            )
-            db.add(tx)
-            existing_hashes.add(row_hash)
-            rows_imported += 1
-
-            if tx_type == "CREDIT":
-                net_amount_change += amount
-            else:
-                net_amount_change -= amount
+                if parsed.tx_type == "CREDIT":
+                    net_amount_change += parsed.amount
+                else:
+                    net_amount_change -= parsed.amount
 
         # Update account balance
         account.current_balance += net_amount_change
@@ -212,6 +182,7 @@ class BankImportService:
 
         return BankImportSummary(
             bank_account_id=bank_account_id,
+            bank_format_detected=resolved_format,
             total_rows_read=total_rows,
             rows_imported=rows_imported,
             duplicates_skipped=duplicates_skipped,

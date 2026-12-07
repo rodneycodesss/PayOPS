@@ -376,12 +376,39 @@ class TumaHttpGateway:
 
     async def get_transaction_status(self, child_token: str, checkout_request_id: str) -> Dict[str, Any]:
         """
-        TODO(tuma-confirm:status-lookup)
-        Unconfirmed status query endpoint. Raises NotSupportedError until Tuma confirms specification.
+        Queries transaction status when TUMA_STATUS_LOOKUP_ENABLED=True using the configured endpoint.
+        Raises NotSupportedError until enabled/confirmed by Tuma [TODO(tuma-confirm:status-lookup)].
         """
-        raise NotSupportedError(
-            "Transaction status query endpoint is unconfirmed by Tuma [TODO(tuma-confirm:status-lookup)]."
-        )
+        if not settings.TUMA_STATUS_LOOKUP_ENABLED:
+            raise NotSupportedError(
+                "Transaction status query endpoint is unconfirmed by Tuma [TODO(tuma-confirm:status-lookup)]."
+            )
+
+        path = settings.TUMA_STATUS_ENDPOINT_TEMPLATE.format(checkout_request_id=checkout_request_id)
+        if not path.startswith("/"):
+            path = f"/{path}"
+        url = f"{self.base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {child_token}",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code in (404, 405, 501):
+                    raise NotSupportedError(
+                        f"Tuma status endpoint returned {resp.status_code} [TODO(tuma-confirm:status-lookup)]."
+                    )
+                if resp.status_code in (401, 403):
+                    raise TumaAuthError("Child token rejected during transaction status lookup.")
+                if resp.status_code == 429:
+                    raise TumaRateLimitError("Rate limit exceeded during transaction status lookup.")
+                if resp.status_code != 200:
+                    raise TumaError(f"Tuma status lookup failed [{resp.status_code}]: {resp.text}")
+                data = resp.json()
+                return data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+        except httpx.RequestError as exc:
+            raise TumaNetworkError(f"Network error querying Tuma transaction status: {str(exc)}") from exc
 
     async def update_child_settlement(
         self, parent_token: str, child_id: str, bank_id: str, account_number: str
@@ -405,12 +432,21 @@ class TumaHttpGateway:
 
     async def verify_webhook_signature(self, headers: Dict[str, str], raw_body: bytes) -> bool:
         """
-        TODO(tuma-confirm:webhook-signature)
-        Unconfirmed webhook HMAC signature header. Raises NotSupportedError until Tuma confirms specification.
+        Verifies HMAC-SHA256 webhook authenticity if TUMA_WEBHOOK_SECRET is configured.
+        Raises NotSupportedError when signature verification is unconfigured and unrequired [TODO(tuma-confirm:webhook-signature)].
         """
-        raise NotSupportedError(
-            "Webhook signature verification is unconfirmed by Tuma [TODO(tuma-confirm:webhook-signature)]."
+        if not settings.TUMA_WEBHOOK_SECRET and not settings.TUMA_REQUIRE_WEBHOOK_SIGNATURE:
+            raise NotSupportedError(
+                "Webhook signature verification is unconfirmed by Tuma [TODO(tuma-confirm:webhook-signature)]."
+            )
+        from app.services.webhook_ingest_service import WebhookIngestService
+        ok, _ = WebhookIngestService.verify_hmac_signature(
+            raw_body=raw_body,
+            headers=headers,
+            secret=settings.TUMA_WEBHOOK_SECRET,
+            require_signature=settings.TUMA_REQUIRE_WEBHOOK_SIGNATURE,
         )
+        return ok
 
 
 class TumaTestRecordedGateway:
@@ -419,11 +455,24 @@ class TumaTestRecordedGateway:
     Strictly used in unit test fixtures; never wired into runtime.
     """
 
-    def __init__(self, should_fail_auth: bool = False, should_fail_creation: bool = False):
+    def __init__(
+        self,
+        should_fail_auth: bool = False,
+        should_fail_creation: bool = False,
+        recorded_statuses: Optional[Dict[str, Dict[str, Any]]] = None,
+        support_status_lookup: Optional[bool] = None,
+    ):
         self.should_fail_auth = should_fail_auth
         self.should_fail_creation = should_fail_creation
+        self.recorded_statuses: Dict[str, Dict[str, Any]] = dict(recorded_statuses or {})
+        self.support_status_lookup = (
+            support_status_lookup
+            if support_status_lookup is not None
+            else bool(recorded_statuses is not None)
+        )
         self.created_businesses: List[Dict[str, Any]] = []
         self.initiated_pushes: List[Dict[str, Any]] = []
+        self.status_queries: List[str] = []
 
     async def authenticate_parent(self) -> str:
         if self.should_fail_auth:
@@ -481,7 +530,12 @@ class TumaTestRecordedGateway:
         return push_record
 
     async def get_transaction_status(self, child_token: str, checkout_request_id: str) -> Dict[str, Any]:
-        raise NotSupportedError("Transaction status query is unconfirmed by Tuma [TODO(tuma-confirm:status-lookup)].")
+        if not self.support_status_lookup:
+            raise NotSupportedError("Transaction status query is unconfirmed by Tuma [TODO(tuma-confirm:status-lookup)].")
+        self.status_queries.append(checkout_request_id)
+        if checkout_request_id in self.recorded_statuses:
+            return self.recorded_statuses[checkout_request_id]
+        return {"status": "pending", "checkout_request_id": checkout_request_id}
 
     async def update_child_settlement(
         self, parent_token: str, child_id: str, bank_id: str, account_number: str

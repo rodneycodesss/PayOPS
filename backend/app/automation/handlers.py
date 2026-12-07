@@ -24,6 +24,11 @@ class TumaSweepPayload(BaseModel):
     timeout_minutes: int = Field(default=5, ge=1, le=1440)
 
 
+class TumaPollPayload(BaseModel):
+    min_age_seconds: int = Field(default=60, ge=5, le=86400)
+    max_age_hours: int = Field(default=24, ge=1, le=168)
+
+
 class ExceptionDigestPayload(BaseModel):
     notify_channel: str = Field(default="INTERNAL", max_length=30)
 
@@ -91,6 +96,25 @@ async def handle_tuma_sweep_pending(ctx: JobExecutionContext, payload: TumaSweep
         "transitioned_to_awaiting_confirmation": moved_count,
         "timeout_minutes": payload.timeout_minutes,
     }
+
+
+@job_registry.register(
+    job_type="tuma.poll_pending",
+    payload_model=TumaPollPayload,
+    description="Polls Tuma transaction-status lookup for unconfirmed checkouts to recover missed webhooks.",
+    default_max_attempts=3,
+    default_backoff_seconds=30,
+    tenant_scoped=False,
+)
+async def handle_tuma_poll_pending(ctx: JobExecutionContext, payload: TumaPollPayload) -> Dict[str, Any]:
+    summary = await TumaCollectionService.poll_pending_transactions(
+        db=ctx.db,
+        min_age_seconds=payload.min_age_seconds,
+        max_age_hours=payload.max_age_hours,
+        tenant_id=ctx.job.tenant_id,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_tuma_poll_completed", job_id=ctx.job.id, **summary)
+    return summary
 
 
 @job_registry.register(

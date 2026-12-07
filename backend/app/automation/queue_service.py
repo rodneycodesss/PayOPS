@@ -33,6 +33,14 @@ DEFAULT_TENANT_RULES: List[Dict[str, Any]] = [
         "config_json": {"timeout_minutes": 5, "cron": "*/5 * * * *"},
     },
     {
+        "rule_key": "tuma_status_poll",
+        "name": "Tuma Pending Transaction Status Polling",
+        "description": "Polls Tuma status lookup API for unconfirmed STK checkouts to recover missed webhooks.",
+        "job_type": "tuma.poll_pending",
+        "is_enabled": True,
+        "config_json": {"min_age_seconds": 60, "max_age_hours": 24, "cron": "*/2 * * * *"},
+    },
+    {
         "rule_key": "exception_digest",
         "name": "Unmatched Reconciliation Exception Digest",
         "description": "Scans open reconciliation exceptions and posts operator alerts.",
@@ -67,6 +75,15 @@ DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
         "job_type": "tuma.sweep_pending",
         "cron_expression": "*/5 * * * *",
         "payload": {"timeout_minutes": 5},
+        "is_active": True,
+    },
+    {
+        "task_key": "tuma_status_poll",
+        "name": "Poll Pending Tuma Transactions",
+        "description": "Polls Tuma transaction-status API for pending checkouts missing webhooks.",
+        "job_type": "tuma.poll_pending",
+        "cron_expression": "*/2 * * * *",
+        "payload": {"min_age_seconds": 60, "max_age_hours": 24},
         "is_active": True,
     },
     {
