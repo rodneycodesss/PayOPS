@@ -125,6 +125,44 @@ class Settings(BaseSettings):
     DARAJA_CALLBACK_URL: Optional[str] = Field(default=None, description="Daraja Public Callback URL")
     DARAJA_SANDBOX_SHORTCODE: str = "174379"
 
+    # Native Automation Engine & Cron Ingress (No Redis/Celery required)
+    INTERNAL_CRON_SECRET: Optional[str] = Field(
+        default=None,
+        description="Shared secret / HMAC signing key protecting POST /internal/jobs/tick"
+    )
+    INTERNAL_CRON_ALLOWED_IPS: str = Field(
+        default="",
+        description="Optional comma-separated IP/CIDR allowlist for POST /internal/jobs/tick"
+    )
+    INTERNAL_CRON_RATE_LIMIT_PER_MIN: int = Field(
+        default=12,
+        description="Maximum tick requests per minute per source IP"
+    )
+    INTERNAL_CRON_MAX_SKEW_SECONDS: int = Field(
+        default=300,
+        description="Maximum timestamp skew (seconds) for HMAC-signed cron calls"
+    )
+    SCHEDULER_ENABLED: bool = Field(
+        default=True,
+        description="Enable in-process APScheduler fallback alongside external host cron"
+    )
+    SCHEDULER_TICK_SECONDS: int = Field(
+        default=60,
+        description="In-process scheduler polling interval in seconds"
+    )
+    JOB_LEASE_SECONDS: int = Field(
+        default=300,
+        description="Lease lock window in seconds before crashed RUNNING jobs are reclaimed"
+    )
+    JOB_BATCH_SIZE: int = Field(
+        default=20,
+        description="Maximum jobs claimed per tick"
+    )
+    AUTOMATION_DEFAULT_TIMEZONE: str = Field(
+        default="Africa/Nairobi",
+        description="Default timezone for scheduled_tasks cron expressions"
+    )
+
     # Base Currency
     DEFAULT_CURRENCY: str = "KES"
 

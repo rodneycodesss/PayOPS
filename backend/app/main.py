@@ -11,6 +11,8 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.api.v1 import api_v1_router
 from app.api.v1.health import liveness, readiness
+from app.api.internal_jobs import router as internal_jobs_router
+from app.automation.scheduler import start_scheduler, stop_scheduler
 from app.services.auth_service import AuthService
 
 
@@ -43,10 +45,16 @@ async def lifespan(app: FastAPI):
         try:
             await AuthService.ensure_system_rbac_seeded(session)
             await session.commit()
-        except Exception as e:
+        except Exception:
             # Table might not exist prior to migrations; continue safely
             await session.rollback()
-    yield
+
+    # Start in-process APScheduler fallback safely alongside host cron
+    start_scheduler()
+    try:
+        yield
+    finally:
+        stop_scheduler()
 
 
 app = FastAPI(
@@ -73,9 +81,10 @@ app.add_middleware(
     expose_headers=["Content-Disposition"]
 )
 
-# Root level health checks
+# Root level health checks and internal cron tick
 app.add_api_route("/health/live", liveness, methods=["GET"], tags=["Health"])
 app.add_api_route("/health/ready", readiness, methods=["GET"], tags=["Health"])
+app.include_router(internal_jobs_router)
 
 # Versioned API routes
 app.include_router(api_v1_router, prefix=settings.API_V1_STR)
@@ -117,8 +126,8 @@ if frontend_dist:
         Serves static files directly if they exist, or falls back to index.html
         for HTML5 pushState client-side routing (/login, /register, /overview, etc.).
         """
-        # Guard API and health endpoints from catching HTML fallback
-        if full_path.startswith("api/") or full_path.startswith("health/"):
+        # Guard API, health, and internal cron endpoints from catching HTML fallback
+        if full_path.startswith("api/") or full_path.startswith("health/") or full_path.startswith("internal/"):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API route not found")
 
         # Direct static asset file (e.g. /favicon.png, /logo-icon.png)

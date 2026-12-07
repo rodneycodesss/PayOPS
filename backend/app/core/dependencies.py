@@ -207,3 +207,15 @@ def require_permission(permission_code: str) -> Callable:
             )
         return context
     return permission_checker
+
+
+def require_any_permission(*permission_codes: str) -> Callable:
+    """FastAPI dependency factory allowing access if context has any listed permission."""
+    async def permission_checker(context: TenantContext = Depends(get_tenant_context)) -> TenantContext:
+        if any(context.has_permission(code) for code in permission_codes):
+            return context
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: requires one of {list(permission_codes)}",
+        )
+    return permission_checker

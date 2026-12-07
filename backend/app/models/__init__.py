@@ -20,6 +20,7 @@ from app.models.reconciliation import (
 from app.models.accounting import ChartOfAccounts, JournalEntry, LedgerEntry
 from app.models.tax import TaxConfiguration, TaxSubmission
 from app.models.notifications import Notification, AutomationJob
+from app.models.automation import ScheduledTask, Job, JobRun, AutomationRule
 from app.models.api_keys import ApiKey
 from app.models.tuma import (
     TumaChildAccount,
@@ -65,6 +66,10 @@ __all__ = [
     "TaxSubmission",
     "Notification",
     "AutomationJob",
+    "ScheduledTask",
+    "Job",
+    "JobRun",
+    "AutomationRule",
     "ApiKey",
     "TumaChildAccount",
     "TenantSettlementDetail",

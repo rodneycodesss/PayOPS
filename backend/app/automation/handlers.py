@@ -1,0 +1,130 @@
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
+
+from app.automation.registry import JobExecutionContext, job_registry, log_structured
+from app.models.notifications import Notification
+from app.models.reconciliation import ReconciliationException
+from app.services.reconciliation_service import ReconciliationService
+from app.services.tuma_collection_service import TumaCollectionService
+
+
+class HeartbeatPayload(BaseModel):
+    source: str = Field(default="scheduler", max_length=64)
+
+
+class ReconciliationRunPayload(BaseModel):
+    date_window_days: int = Field(default=3, ge=1, le=30)
+    run_type: str = Field(default="AUTOMATIC", max_length=30)
+
+
+class TumaSweepPayload(BaseModel):
+    timeout_minutes: int = Field(default=5, ge=1, le=1440)
+
+
+class ExceptionDigestPayload(BaseModel):
+    notify_channel: str = Field(default="INTERNAL", max_length=30)
+
+
+@job_registry.register(
+    job_type="system.heartbeat",
+    payload_model=HeartbeatPayload,
+    description="Verifies database readiness and automation worker liveness.",
+    default_max_attempts=3,
+    default_backoff_seconds=15,
+    tenant_scoped=False,
+)
+async def handle_system_heartbeat(ctx: JobExecutionContext, payload: HeartbeatPayload) -> Dict[str, Any]:
+    await ctx.db.execute(text("SELECT 1"))
+    result = {
+        "status": "healthy",
+        "source": payload.source,
+        "worker_id": ctx.worker_id,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    log_structured(ctx.logger, logging.INFO, "handler_heartbeat_ok", job_id=ctx.job.id, **result)
+    return result
+
+
+@job_registry.register(
+    job_type="reconciliation.run",
+    payload_model=ReconciliationRunPayload,
+    description="Runs the 5-tier deterministic payment-to-invoice reconciliation engine.",
+    default_max_attempts=4,
+    default_backoff_seconds=60,
+    tenant_scoped=True,
+)
+async def handle_reconciliation_run(ctx: JobExecutionContext, payload: ReconciliationRunPayload) -> Dict[str, Any]:
+    run = await ReconciliationService.run_reconciliation(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        run_type=payload.run_type,
+        date_window_days=payload.date_window_days,
+        user_id=ctx.job.created_by,
+    )
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "total_candidates": run.total_candidates,
+        "matched_count": run.matched_count,
+        "exception_count": run.exception_count,
+        "summary_notes": run.summary_notes,
+    }
+
+
+@job_registry.register(
+    job_type="tuma.sweep_pending",
+    payload_model=TumaSweepPayload,
+    description="Moves stale INITIATED Tuma STK checkouts into AWAITING_CONFIRMATION.",
+    default_max_attempts=3,
+    default_backoff_seconds=30,
+    tenant_scoped=False,
+)
+async def handle_tuma_sweep_pending(ctx: JobExecutionContext, payload: TumaSweepPayload) -> Dict[str, Any]:
+    moved_count = await TumaCollectionService.sweep_pending_requests(
+        db=ctx.db,
+        timeout_minutes=payload.timeout_minutes,
+    )
+    return {
+        "transitioned_to_awaiting_confirmation": moved_count,
+        "timeout_minutes": payload.timeout_minutes,
+    }
+
+
+@job_registry.register(
+    job_type="reconciliation.exception_digest",
+    payload_model=ExceptionDigestPayload,
+    description="Counts open reconciliation exceptions for tenant review alerting.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=True,
+)
+async def handle_exception_digest(ctx: JobExecutionContext, payload: ExceptionDigestPayload) -> Dict[str, Any]:
+    stmt = select(ReconciliationException).where(
+        ReconciliationException.tenant_id == ctx.job.tenant_id,
+        ReconciliationException.status == "OPEN",
+    )
+    open_exceptions = list((await ctx.db.execute(stmt)).scalars().all())
+
+    if open_exceptions:
+        ctx.db.add(
+            Notification(
+                tenant_id=ctx.job.tenant_id,
+                channel="EMAIL",
+                recipient="ops@tenant",
+                subject=f"{len(open_exceptions)} Open Reconciliation Exceptions Require Review",
+                message_body=(
+                    f"PayOps detected {len(open_exceptions)} unresolved reconciliation exceptions "
+                    f"awaiting manual allocation."
+                ),
+                status="PENDING",
+            )
+        )
+        await ctx.db.commit()
+
+    return {
+        "open_exceptions_count": len(open_exceptions),
+        "exception_ids": [ex.id for ex in open_exceptions[:20]],
+    }

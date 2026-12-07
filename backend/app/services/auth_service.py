@@ -87,7 +87,9 @@ DEFAULT_PERMISSIONS = [
     
     # Reports & Automations
     {"code": "report:view", "name": "View Financial Reports", "module": "reports"},
-    {"code": "automation:manage", "name": "Manage n8n Automations", "module": "automations"},
+    {"code": "automation:manage", "name": "Manage Native Automations", "module": "automations"},
+    {"code": "automation:view", "name": "View Automations & Job Queue", "module": "automations"},
+    {"code": "automation:run", "name": "Trigger & Retry Automation Jobs", "module": "automations"},
 ]
 
 DEFAULT_ROLES = {
@@ -98,7 +100,7 @@ DEFAULT_ROLES = {
         "payment:initiate", "payment:record", "payment:view", "bank:import", "bank:view",
         "reconciliation:run", "reconciliation:resolve", "reconciliation:view",
         "ledger:post", "ledger:view", "tax:manage", "etims:review", "etims:record_manual",
-        "report:view", "automation:manage"
+        "report:view", "automation:manage", "automation:view", "automation:run"
     ],
     "accountant": [
         "invoice:view", "payment:view", "bank:import", "bank:view",
@@ -226,6 +228,8 @@ class AuthService:
                 )
                 db.add(tax)
 
+        from app.automation.queue_service import JobQueueService
+        await JobQueueService.ensure_tenant_defaults(db, tenant_id, commit=False)
         await db.flush()
 
     @staticmethod
