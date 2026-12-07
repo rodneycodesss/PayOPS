@@ -7,6 +7,36 @@ export class ApiError extends Error {
   }
 }
 
+const SKIP_REFRESH_PREFIXES = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/verify-email-link',
+  '/auth/magic-link',
+  '/auth/demo-login',
+  '/auth/refresh',
+];
+
+async function extractErrorMessage(response: Response): Promise<string> {
+  const errorData = await response.json().catch(() => null);
+  if (!errorData || !errorData.detail) {
+    return `HTTP ${response.status}`;
+  }
+  if (typeof errorData.detail === 'string') {
+    return errorData.detail;
+  }
+  if (Array.isArray(errorData.detail)) {
+    return errorData.detail
+      .map((item: any) => {
+        if (typeof item === 'string') return item;
+        const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : '';
+        const msg = item?.msg || 'Invalid value';
+        return field ? `${field}: ${msg}` : msg;
+      })
+      .join('; ');
+  }
+  return `HTTP ${response.status}`;
+}
+
 export async function apiRequest<T>(
   endpoint: string,
   options: RequestInit = {}
@@ -27,8 +57,9 @@ export async function apiRequest<T>(
     headers,
   });
 
-  if (response.status === 401 && endpoint !== '/auth/login' && endpoint !== '/auth/register') {
-    // Try to refresh token or clear on failure
+  const shouldSkipRefresh = SKIP_REFRESH_PREFIXES.some((prefix) => endpoint.startsWith(prefix));
+
+  if (response.status === 401 && !shouldSkipRefresh) {
     const refreshToken = localStorage.getItem('refresh_token');
     if (refreshToken) {
       try {
@@ -46,10 +77,13 @@ export async function apiRequest<T>(
             ...options,
             headers,
           });
-          if (!retryRes.ok) throw new ApiError(retryRes.status, 'Request failed');
+          if (!retryRes.ok) {
+            throw new ApiError(retryRes.status, await extractErrorMessage(retryRes));
+          }
           return retryRes.json();
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
         localStorage.removeItem('access_token');
         localStorage.removeItem('refresh_token');
       }
@@ -57,8 +91,7 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: 'Request failed' }));
-    throw new ApiError(response.status, errorData.detail || `HTTP ${response.status}`);
+    throw new ApiError(response.status, await extractErrorMessage(response));
   }
 
   return response.json();

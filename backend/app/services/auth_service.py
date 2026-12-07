@@ -399,6 +399,13 @@ class AuthService:
         db.add(otp_record)
         await db.commit()
 
+        await EmailService.send_registration_otp(
+            to_email=norm_email,
+            otp_code=raw_code,
+            full_name=full_name.strip(),
+            business_name=business_name.strip(),
+        )
+
         logger.info(f"[REGISTRATION OTP] Code for {norm_email}: {raw_code}")
 
         dev_otp = raw_code if settings.APP_ENV != "production" else None
@@ -435,6 +442,18 @@ class AuthService:
         otp.expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
         otp.attempts = 0
         await db.commit()
+
+        try:
+            payload = json.loads(otp.payload_json)
+        except Exception:
+            payload = {}
+
+        await EmailService.send_registration_otp(
+            to_email=norm_email,
+            otp_code=raw_code,
+            full_name=payload.get("full_name"),
+            business_name=payload.get("business_name"),
+        )
 
         logger.info(f"[REGISTRATION OTP RESEND] New code for {norm_email}: {raw_code}")
 

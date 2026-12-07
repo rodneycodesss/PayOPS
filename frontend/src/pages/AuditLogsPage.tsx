@@ -52,21 +52,30 @@ export const AuditLogsPage: React.FC = () => {
     async function loadAuditLogs() {
       setIsLoading(true);
       try {
-        const real = await apiRequest<any[]>('/audit/logs');
+        const real = await apiRequest<any[]>('/audit-logs');
         if (real && real.length > 0) {
           setHasRealData(true);
-          const mapped: AuditRow[] = real.map((log) => ({
-            id: log.id,
-            when: new Date(log.created_at).toLocaleDateString('en-KE', {
-              day: '2-digit',
-              month: 'short',
-              hour: '2-digit',
-              minute: '2-digit',
-            }),
-            who: log.user_email || log.action_by || 'System',
-            action: log.action || 'Ledger event',
-            record: log.entity_id || log.details || 'System record',
-          }));
+          const mapped: AuditRow[] = real.map((log) => {
+            let recordLabel = log.resource_id || log.resource_type || 'System record';
+            if (!log.resource_id && log.details) {
+              recordLabel =
+                typeof log.details === 'string'
+                  ? log.details
+                  : `${log.resource_type || 'record'} · ${JSON.stringify(log.details)}`;
+            }
+            return {
+              id: log.id,
+              when: new Date(log.created_at).toLocaleDateString('en-KE', {
+                day: '2-digit',
+                month: 'short',
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+              who: log.actor_email || log.user_email || log.action_by || 'System',
+              action: log.action || 'Ledger event',
+              record: recordLabel,
+            };
+          });
           setLogs(mapped);
         } else {
           setHasRealData(false);

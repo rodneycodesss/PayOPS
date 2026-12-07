@@ -1,4 +1,5 @@
 import pytest
+from unittest.mock import AsyncMock, patch
 from httpx import AsyncClient
 
 
@@ -6,9 +7,9 @@ from httpx import AsyncClient
 async def test_registration_otp_flow(client: AsyncClient):
     """
     Verifies full OTP flow during tenant registration:
-    1. Request OTP for registration
+    1. Request OTP for registration (and confirm email dispatch)
     2. Attempt verification with bad code (must fail with remaining attempts count)
-    3. Resend OTP
+    3. Resend OTP (and confirm email dispatch)
     4. Verify with valid OTP code -> returns tokens and provisions organization
     5. Attempt replay with already used OTP -> must fail
     """
@@ -22,33 +23,42 @@ async def test_registration_otp_flow(client: AsyncClient):
         "phone": "+254711223344"
     }
 
-    # 1. Request registration OTP
-    req_res = await client.post("/api/v1/auth/register/request-otp", json=reg_payload)
-    assert req_res.status_code == 200, req_res.text
-    req_data = req_res.json()
-    assert req_data["email"] == "eunice@expresslogistics.co.ke"
-    assert "Verification code sent" in req_data["message"]
-    assert req_data["dev_otp"] is not None
-    assert len(req_data["dev_otp"]) == 6
-    dev_otp_1 = req_data["dev_otp"]
+    with patch(
+        "app.services.auth_service.EmailService.send_registration_otp",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as mock_send_reg_otp:
+        # 1. Request registration OTP
+        req_res = await client.post("/api/v1/auth/register/request-otp", json=reg_payload)
+        assert req_res.status_code == 200, req_res.text
+        req_data = req_res.json()
+        assert req_data["email"] == "eunice@expresslogistics.co.ke"
+        assert "Verification code sent" in req_data["message"]
+        assert req_data["dev_otp"] is not None
+        assert len(req_data["dev_otp"]) == 6
+        dev_otp_1 = req_data["dev_otp"]
+        assert mock_send_reg_otp.call_count == 1
+        assert mock_send_reg_otp.call_args.kwargs["otp_code"] == dev_otp_1
 
-    # 2. Verify with incorrect OTP code -> 400
-    bad_verify_res = await client.post(
-        "/api/v1/auth/register/verify-otp",
-        json={"email": "eunice@expresslogistics.co.ke", "code": "000000"}
-    )
-    assert bad_verify_res.status_code == 400
-    assert "Invalid verification code" in bad_verify_res.json()["detail"]
+        # 2. Verify with incorrect OTP code -> 400
+        bad_verify_res = await client.post(
+            "/api/v1/auth/register/verify-otp",
+            json={"email": "eunice@expresslogistics.co.ke", "code": "000000"}
+        )
+        assert bad_verify_res.status_code == 400
+        assert "Invalid verification code" in bad_verify_res.json()["detail"]
 
-    # 3. Resend OTP
-    resend_res = await client.post(
-        "/api/v1/auth/register/resend-otp",
-        json={"email": "eunice@expresslogistics.co.ke"}
-    )
-    assert resend_res.status_code == 200
-    resend_data = resend_res.json()
-    assert resend_data["dev_otp"] is not None
-    dev_otp_2 = resend_data["dev_otp"]
+        # 3. Resend OTP
+        resend_res = await client.post(
+            "/api/v1/auth/register/resend-otp",
+            json={"email": "eunice@expresslogistics.co.ke"}
+        )
+        assert resend_res.status_code == 200
+        resend_data = resend_res.json()
+        assert resend_data["dev_otp"] is not None
+        dev_otp_2 = resend_data["dev_otp"]
+        assert mock_send_reg_otp.call_count == 2
+        assert mock_send_reg_otp.call_args.kwargs["otp_code"] == dev_otp_2
 
     # 4. Verify with valid OTP code -> 201 Created and tokens returned
     good_verify_res = await client.post(

@@ -55,13 +55,20 @@ export const RegisterPage: React.FC = () => {
     e.preventDefault();
     setError(null);
     setInfoMessage(null);
+
+    const trimmedKra = kraPin.trim().toUpperCase();
+    if (trimmedKra && trimmedKra.length !== 11) {
+      setError('KRA PIN must be 11 characters (e.g. P051234567A), or leave it blank.');
+      return;
+    }
+
     setIsSubmitting(true);
 
     try {
       const res = await requestRegisterOtp({
         business_name: businessName,
         trading_name: tradingName || undefined,
-        kra_pin: kraPin ? kraPin.toUpperCase() : undefined,
+        kra_pin: trimmedKra || undefined,
         full_name: fullName,
         email,
         password,
@@ -206,6 +213,7 @@ export const RegisterPage: React.FC = () => {
                     </label>
                     <input
                       type="text"
+                      maxLength={11}
                       value={kraPin}
                       onChange={(e) => setKraPin(e.target.value.toUpperCase())}
                       placeholder="P051234567A"
