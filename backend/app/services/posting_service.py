@@ -107,7 +107,17 @@ def _enforce_posted_ledger_immutability(session: Session, flush_context, instanc
                         )
             _track_touched_journal(session, obj.id)
 
+    pending = session.info.setdefault("_pending_journal_objs", set())
     for obj in list(session.new):
+        if (isinstance(obj, JournalEntry) and obj.status == "POSTED") or isinstance(obj, LedgerEntry):
+            pending.add(obj)
+
+
+@event.listens_for(Session, "after_flush")
+def _collect_touched_journals(session: Session, flush_context) -> None:
+    """Record POSTED JournalEntry IDs after flush once primary keys are assigned."""
+    pending = session.info.pop("_pending_journal_objs", None) or ()
+    for obj in pending:
         if isinstance(obj, JournalEntry) and obj.status == "POSTED":
             _track_touched_journal(session, obj.id)
         elif isinstance(obj, LedgerEntry):
@@ -120,6 +130,8 @@ def _enforce_posted_journal_balance(session: Session) -> None:
     Verifies before COMMIT that every POSTED journal touched in this transaction
     has at least two lines and strictly equals sum(DEBIT) == sum(CREDIT).
     """
+    if session.new or session.dirty or session.deleted:
+        session.flush()
     journal_ids = session.info.get("_touched_journal_ids")
     if not journal_ids:
         return

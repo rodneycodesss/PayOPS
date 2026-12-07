@@ -459,10 +459,11 @@ async def test_ledger_immutability_constraints_and_adjusting_entries(
             LedgerLineCreate(account_code="1200", entry_type="CREDIT", amount=Decimal("2000.00")),
         ],
     )
+    journal_id = str(journal.id)
 
     line = (
         await db_session.execute(
-            select(LedgerEntry).where(LedgerEntry.journal_entry_id == journal.id).limit(1)
+            select(LedgerEntry).where(LedgerEntry.journal_entry_id == journal_id).limit(1)
         )
     ).scalar_one()
 
@@ -474,7 +475,7 @@ async def test_ledger_immutability_constraints_and_adjusting_entries(
 
     # 2. Mutating posted JournalEntry narration must fail closed
     journal_fresh = (
-        await db_session.execute(select(JournalEntry).where(JournalEntry.id == journal.id))
+        await db_session.execute(select(JournalEntry).where(JournalEntry.id == journal_id))
     ).scalar_one()
     journal_fresh.narration = "Tampered narration"
     with pytest.raises(ImmutableLedgerError):
@@ -483,7 +484,7 @@ async def test_ledger_immutability_constraints_and_adjusting_entries(
 
     # 3. Deleting posted JournalEntry must fail closed
     journal_del = (
-        await db_session.execute(select(JournalEntry).where(JournalEntry.id == journal.id))
+        await db_session.execute(select(JournalEntry).where(JournalEntry.id == journal_id))
     ).scalar_one()
     await db_session.delete(journal_del)
     with pytest.raises(ImmutableLedgerError):
@@ -543,7 +544,7 @@ async def test_ledger_immutability_constraints_and_adjusting_entries(
         db=db_session,
         tenant_id=tenant_id,
         narration="Bank fee adjustment on IMMUT-01",
-        reference_id=journal.id,
+        reference_id=journal_id,
         lines=[
             LedgerLineCreate(account_code="6100", entry_type="DEBIT", amount=Decimal("50.00")),
             LedgerLineCreate(account_code="1010", entry_type="CREDIT", amount=Decimal("50.00")),
@@ -644,16 +645,16 @@ async def test_concurrent_reconciliation_workers_and_optimistic_locking(tmp_path
         await s1.commit()
 
         # Worker 2 holds stale version=1 -> optimistic lock MUST block double-allocation
-        await ReconciliationService._execute_allocation(
-            db=s2,
-            run=None,
-            payment=p2,
-            invoice=i2,
-            customer=c2,
-            rule_applied="R2_EXACT_INVOICE_REF",
-            confidence="HIGH",
-        )
         with pytest.raises(StaleDataError):
+            await ReconciliationService._execute_allocation(
+                db=s2,
+                run=None,
+                payment=p2,
+                invoice=i2,
+                customer=c2,
+                rule_applied="R2_EXACT_INVOICE_REF",
+                confidence="HIGH",
+            )
             await s2.flush()
         await s2.rollback()
 
