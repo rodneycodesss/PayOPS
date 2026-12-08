@@ -11,13 +11,18 @@ from app.models.reconciliation import (
     ReconciliationMatch,
     ReconciliationException,
 )
+from app.schemas.audit import AuditLogResponse
 from app.schemas.reconciliation import (
-    ReconciliationRunCreate,
-    ReconciliationRunResponse,
+    BulkApproveRequest,
+    BulkApproveResponse,
+    ExceptionResolveRequest,
+    ReconciliationExceptionResponse,
     ReconciliationMatchResponse,
     ReconciliationMetricsResponse,
-    ReconciliationExceptionResponse,
-    ExceptionResolveRequest,
+    ReconciliationRunCreate,
+    ReconciliationRunResponse,
+    SplitAllocateRequest,
+    SplitAllocateResponse,
 )
 from app.services.reconciliation_service import ReconciliationService
 
@@ -90,13 +95,27 @@ async def list_matches(
     context: TenantContext = Depends(require_permission("reconciliation:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Lists successful reconciliation matches and allocations."""
+    """Lists successful reconciliation matches and allocations with invoice/payment references."""
     stmt = select(ReconciliationMatch).where(ReconciliationMatch.tenant_id == context.tenant_id)
     if run_id:
         stmt = stmt.where(ReconciliationMatch.run_id == run_id)
     stmt = stmt.order_by(ReconciliationMatch.created_at.desc()).offset(offset).limit(limit)
-    res = await db.execute(stmt)
-    return res.scalars().all()
+    matches = list((await db.execute(stmt)).scalars().all())
+    return await ReconciliationService.hydrate_matches(db, context.tenant_id, matches)
+
+
+@router.get("/audit-trail", response_model=List[AuditLogResponse])
+async def get_reconciliation_audit_trail(
+    limit: int = Query(50, ge=1, le=200),
+    context: TenantContext = Depends(require_permission("reconciliation:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lists reconciliation-specific immutable audit trail entries for reviewers."""
+    return await ReconciliationService.list_reconciliation_audit_logs(
+        db=db,
+        tenant_id=context.tenant_id,
+        limit=limit,
+    )
 
 
 @router.get("/metrics", response_model=ReconciliationMetricsResponse)
@@ -143,8 +162,26 @@ async def list_exceptions(
         elif upper != "ALL":
             stmt = stmt.where(ReconciliationException.status == upper)
     stmt = stmt.order_by(ReconciliationException.created_at.desc()).offset(offset).limit(limit)
-    res = await db.execute(stmt)
-    return res.scalars().all()
+    exceptions = list((await db.execute(stmt)).scalars().all())
+    return await ReconciliationService.hydrate_exceptions(db, context.tenant_id, exceptions)
+
+
+@router.post("/exceptions/bulk-approve", response_model=BulkApproveResponse)
+async def bulk_approve_exceptions(
+    payload: BulkApproveRequest,
+    context: TenantContext = Depends(require_permission("reconciliation:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bulk-approves selected SUGGESTED reconciliation matches with ledger posting and audit trail."""
+    actor_email = context.user.email if context.user else context.user_id
+    return await ReconciliationService.bulk_approve_suggested(
+        db=db,
+        tenant_id=context.tenant_id,
+        exception_ids=payload.exception_ids,
+        notes=payload.notes,
+        user_id=context.user_id,
+        actor_email=actor_email,
+    )
 
 
 @router.post("/exceptions/{exception_id}/approve-suggested", response_model=ReconciliationExceptionResponse)
@@ -155,8 +192,9 @@ async def approve_suggested_match(
     db: AsyncSession = Depends(get_db),
 ):
     """One-click approval of a SUGGESTED reconciliation match with full ledger posting and audit log."""
+    actor_email = context.user.email if context.user else context.user_id
     try:
-        return await ReconciliationService.resolve_exception(
+        resolved = await ReconciliationService.resolve_exception(
             db=db,
             tenant_id=context.tenant_id,
             exception_id=exception_id,
@@ -164,6 +202,32 @@ async def approve_suggested_match(
             invoice_id=None,
             resolution_notes=(notes or "One-click approval of suggested reconciliation match")[:500],
             user_id=context.user_id,
+            actor_email=actor_email,
+        )
+        return (await ReconciliationService.hydrate_exceptions(db, context.tenant_id, [resolved]))[0]
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.post("/exceptions/{exception_id}/split-allocate", response_model=SplitAllocateResponse)
+async def split_allocate_exception(
+    exception_id: str,
+    payload: SplitAllocateRequest,
+    context: TenantContext = Depends(require_permission("reconciliation:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Splits an unallocated payment exception across multiple invoices in one atomic transaction."""
+    actor_email = context.user.email if context.user else context.user_id
+    try:
+        return await ReconciliationService.split_allocate_exception(
+            db=db,
+            tenant_id=context.tenant_id,
+            exception_id=exception_id,
+            allocations=[(item.invoice_id, item.amount) for item in payload.allocations],
+            record_remaining_as_credit=payload.record_remaining_as_credit,
+            notes=payload.notes,
+            user_id=context.user_id,
+            actor_email=actor_email,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -177,6 +241,7 @@ async def resolve_exception(
     db: AsyncSession = Depends(get_db),
 ):
     """Manually resolves an exception with full audit tracking."""
+    actor_email = context.user.email if context.user else context.user_id
     try:
         resolved = await ReconciliationService.resolve_exception(
             db=db,
@@ -186,7 +251,8 @@ async def resolve_exception(
             invoice_id=payload.invoice_id,
             resolution_notes=payload.resolution_notes,
             user_id=context.user_id,
+            actor_email=actor_email,
         )
-        return resolved
+        return (await ReconciliationService.hydrate_exceptions(db, context.tenant_id, [resolved]))[0]
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

@@ -2,13 +2,14 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.automation.cron_utils import ensure_utc
 from app.models.accounting import ChartOfAccounts, JournalEntry, LedgerEntry
+from app.models.audit import AuditLog
 from app.models.automation import AutomationRule
 from app.models.banking import BankTransaction
 from app.models.customers import Customer
@@ -1088,6 +1089,7 @@ class ReconciliationService:
         invoice_id: Optional[str],
         resolution_notes: str,
         user_id: Optional[str],
+        actor_email: Optional[str] = None,
     ) -> ReconciliationException:
         """
         Resolves an exception manually inside a single transaction with balanced ledger posting & audit trail:
@@ -1107,6 +1109,7 @@ class ReconciliationService:
             return exception_rec
 
         now_utc = datetime.now(timezone.utc)
+        audit_actor = (actor_email or user_id or "system").strip()
 
         if action == "ALLOCATE_INVOICE":
             target_inv_id = invoice_id or exception_rec.suggested_invoice_id
@@ -1231,7 +1234,7 @@ class ReconciliationService:
             resource_type="reconciliation_exception",
             resource_id=exception_rec.id,
             tenant_id=tenant_id,
-            actor_email=user_id or "system",
+            actor_email=audit_actor,
             details={
                 "action": action,
                 "invoice_id": invoice_id or exception_rec.suggested_invoice_id,
@@ -1243,3 +1246,480 @@ class ReconciliationService:
         await db.commit()
         await db.refresh(exception_rec)
         return exception_rec
+
+    @classmethod
+    async def bulk_approve_suggested(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        exception_ids: List[str],
+        notes: Optional[str] = None,
+        user_id: Optional[str] = None,
+        actor_email: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Bulk-approves multiple open SUGGESTED reconciliation exceptions.
+        Each item allocates cleanly with ledger posting and audit logging.
+        """
+        unique_ids = list(dict.fromkeys(eid.strip() for eid in exception_ids if eid and eid.strip()))
+        approved_ids: List[str] = []
+        skipped: List[Dict[str, str]] = []
+        audit_actor = (actor_email or user_id or "system").strip()
+        note_text = (notes or "Bulk approved suggested reconciliation match").strip()[:500]
+
+        for eid in unique_ids:
+            ex = (
+                await db.execute(
+                    select(ReconciliationException).where(
+                        ReconciliationException.id == eid,
+                        ReconciliationException.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if not ex:
+                skipped.append({"id": eid, "reason": "Exception not found"})
+                continue
+            if ex.status != "OPEN":
+                skipped.append({"id": eid, "reason": f"Exception already {ex.status}"})
+                continue
+            if not ex.suggested_invoice_id:
+                skipped.append({"id": eid, "reason": "No suggested invoice attached"})
+                continue
+            try:
+                await cls.resolve_exception(
+                    db=db,
+                    tenant_id=tenant_id,
+                    exception_id=eid,
+                    action="ALLOCATE_INVOICE",
+                    invoice_id=ex.suggested_invoice_id,
+                    resolution_notes=note_text,
+                    user_id=user_id,
+                    actor_email=audit_actor,
+                )
+                approved_ids.append(eid)
+            except (ValueError, StaleDataError, IntegrityError) as exc:
+                await db.rollback()
+                skipped.append({"id": eid, "reason": str(exc)})
+
+        if approved_ids:
+            await AuditService.log_event(
+                db=db,
+                action="RECONCILIATION_BULK_APPROVED",
+                resource_type="reconciliation_exception",
+                resource_id=approved_ids[0],
+                tenant_id=tenant_id,
+                actor_email=audit_actor,
+                details={
+                    "approved_count": len(approved_ids),
+                    "approved_ids": approved_ids,
+                    "skipped_count": len(skipped),
+                    "notes": note_text,
+                },
+            )
+            await db.commit()
+
+        return {
+            "approved_count": len(approved_ids),
+            "failed_count": len(skipped),
+            "approved_ids": approved_ids,
+            "skipped": skipped,
+        }
+
+    @classmethod
+    async def split_allocate_exception(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        exception_id: str,
+        allocations: List[Tuple[str, Decimal]],
+        record_remaining_as_credit: bool,
+        notes: str,
+        user_id: Optional[str] = None,
+        actor_email: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Splits a single payment exception across multiple open invoices inside one
+        atomic database transaction, posting a single balanced double-entry journal
+        and recording an immutable audit entry.
+        """
+        if not allocations:
+            raise ValueError("At least one invoice allocation is required.")
+
+        seen_invoices: set[str] = set()
+        clean_allocs: List[Tuple[str, Decimal]] = []
+        for inv_id, amt in allocations:
+            if inv_id in seen_invoices:
+                raise ValueError(f"Duplicate invoice '{inv_id}' in split allocation request.")
+            seen_invoices.add(inv_id)
+            dec_amt = Decimal(str(amt)).quantize(Decimal("0.01"))
+            if dec_amt <= Decimal("0.00"):
+                raise ValueError("Each split allocation amount must be greater than zero.")
+            clean_allocs.append((inv_id, dec_amt))
+
+        ex = (
+            await db.execute(
+                select(ReconciliationException).where(
+                    ReconciliationException.id == exception_id,
+                    ReconciliationException.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not ex:
+            raise ValueError(f"Exception {exception_id} not found")
+        if ex.status != "OPEN":
+            raise ValueError(f"Exception is already {ex.status}")
+        if not ex.payment_id:
+            raise ValueError("Only payment exceptions can be split-allocated across invoices.")
+
+        payment = (
+            await db.execute(
+                select(Payment).where(Payment.id == ex.payment_id, Payment.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
+        if not payment:
+            raise ValueError("Payment associated with this exception was not found.")
+
+        total_requested = sum((amt for _, amt in clean_allocs), Decimal("0.00"))
+        if total_requested > payment.unallocated_amount:
+            raise ValueError(
+                f"Split total (KES {total_requested:,.2f}) exceeds unallocated payment amount "
+                f"(KES {payment.unallocated_amount:,.2f})."
+            )
+
+        invoices = {
+            inv.id: inv
+            for inv in (
+                await db.execute(
+                    select(Invoice).where(
+                        Invoice.tenant_id == tenant_id,
+                        Invoice.id.in_(list(seen_invoices)),
+                    )
+                )
+            ).scalars().all()
+        }
+        resolved_pairs: List[Tuple[Invoice, Decimal]] = []
+        for inv_id, dec_amt in clean_allocs:
+            inv = invoices.get(inv_id)
+            if not inv:
+                raise ValueError(f"Invoice {inv_id} not found for this tenant.")
+            if dec_amt > inv.balance_due:
+                raise ValueError(
+                    f"Allocation KES {dec_amt:,.2f} exceeds remaining balance KES {inv.balance_due:,.2f} "
+                    f"on {inv.invoice_number}."
+                )
+            resolved_pairs.append((inv, dec_amt))
+
+        pay_dt = ensure_utc(payment.payment_date or payment.created_at) or datetime.now(timezone.utc)
+        pay_date_only = pay_dt.date()
+        time_to_match = max(0, int((datetime.now(timezone.utc) - pay_dt).total_seconds()))
+
+        created_matches: List[ReconciliationMatch] = []
+        for inv, dec_amt in resolved_pairs:
+            db.add(
+                PaymentAllocation(
+                    tenant_id=tenant_id,
+                    payment_id=payment.id,
+                    invoice_id=inv.id,
+                    allocated_amount=dec_amt,
+                    currency="KES",
+                    status="ACTIVE",
+                )
+            )
+            inv.paid_amount += dec_amt
+            inv.balance_due = inv.total_amount - inv.paid_amount
+            inv.status = "PAID" if inv.balance_due <= Decimal("0.00") else "PARTIALLY_PAID"
+
+            is_late = bool(inv.due_date and pay_date_only > inv.due_date)
+            late_days = (pay_date_only - inv.due_date).days if is_late and inv.due_date else 0
+
+            match = ReconciliationMatch(
+                tenant_id=tenant_id,
+                run_id=ex.run_id,
+                payment_id=payment.id,
+                invoice_id=inv.id,
+                rule_applied="R5_MANUAL_SPLIT",
+                confidence="MANUAL_CONFIRMED",
+                confidence_score=Decimal("1.0000"),
+                outcome="MANUAL_MATCHED",
+                match_reasons={
+                    "split_notes": notes,
+                    "invoice_number": inv.invoice_number,
+                    **({"is_late_payment": True, "late_days": late_days} if is_late else {}),
+                },
+                is_late_payment=is_late,
+                time_to_match_seconds=time_to_match,
+                matched_amount=dec_amt,
+                currency="KES",
+            )
+            db.add(match)
+            created_matches.append(match)
+
+        payment.allocated_amount += total_requested
+        payment.unallocated_amount = payment.amount - payment.allocated_amount
+
+        credit_added = Decimal("0.00")
+        if record_remaining_as_credit and payment.unallocated_amount > Decimal("0.00"):
+            cust_id = payment.customer_id or resolved_pairs[0][0].customer_id
+            customer = (
+                await db.execute(select(Customer).where(Customer.id == cust_id))
+            ).scalar_one_or_none()
+            if customer:
+                credit_added = payment.unallocated_amount
+                customer.credit_balance += credit_added
+                meta = dict(payment.metadata_json or {})
+                meta["overpayment_credited"] = True
+                meta["overpayment_amount"] = str(credit_added)
+                payment.metadata_json = meta
+
+        await db.flush()
+
+        journal_entry_id: Optional[str] = None
+        has_coa = (
+            await db.execute(
+                select(ChartOfAccounts.id).where(
+                    ChartOfAccounts.tenant_id == tenant_id,
+                    ChartOfAccounts.code == "1200",
+                )
+            )
+        ).scalar_one_or_none()
+        if has_coa:
+            journal = await PostingService.post_reconciliation_allocations(
+                db=db,
+                tenant_id=tenant_id,
+                payment=payment,
+                invoice_allocations=resolved_pairs,
+                reference_id=ex.id,
+                reference_type="RECONCILIATION_SPLIT",
+                overpayment_credited=credit_added,
+                user_id=user_id,
+                commit=False,
+            )
+            if journal:
+                journal_entry_id = journal.id
+                for m in created_matches:
+                    m.journal_entry_id = journal.id
+
+        now_utc = datetime.now(timezone.utc)
+        audit_actor = (actor_email or user_id or "system").strip()
+        ex.status = "RESOLVED"
+        ex.resolution_notes = notes
+        ex.resolved_by = user_id
+        ex.resolved_at = now_utc
+
+        await AuditService.log_event(
+            db=db,
+            action="RECONCILIATION_SPLIT_ALLOCATED",
+            resource_type="reconciliation_exception",
+            resource_id=ex.id,
+            tenant_id=tenant_id,
+            actor_email=audit_actor,
+            details={
+                "payment_id": payment.id,
+                "allocations": [
+                    {"invoice_id": inv.id, "invoice_number": inv.invoice_number, "amount": str(amt)}
+                    for inv, amt in resolved_pairs
+                ],
+                "total_allocated": str(total_requested),
+                "customer_credit_added": str(credit_added),
+                "journal_entry_id": journal_entry_id,
+                "notes": notes,
+            },
+        )
+
+        await db.commit()
+        await db.refresh(ex)
+
+        hydrated_list = await cls.hydrate_exceptions(db, tenant_id, [ex])
+        return {
+            "exception": hydrated_list[0],
+            "allocations_created": len(resolved_pairs),
+            "total_allocated": total_requested,
+            "customer_credit_added": credit_added,
+            "journal_entry_id": journal_entry_id,
+        }
+
+    @classmethod
+    async def hydrate_exceptions(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        exceptions: List[ReconciliationException],
+    ) -> List[Dict[str, Any]]:
+        """Batch-hydrates Payment, suggested Invoice/Customer, and BankTransaction details for UI."""
+        if not exceptions:
+            return []
+
+        payment_ids = {ex.payment_id for ex in exceptions if ex.payment_id}
+        invoice_ids = {ex.suggested_invoice_id for ex in exceptions if ex.suggested_invoice_id}
+        bank_tx_ids = {ex.bank_transaction_id for ex in exceptions if ex.bank_transaction_id}
+
+        payments_map: Dict[str, Payment] = {}
+        if payment_ids:
+            payments_map = {
+                p.id: p
+                for p in (
+                    await db.execute(
+                        select(Payment).where(Payment.tenant_id == tenant_id, Payment.id.in_(payment_ids))
+                    )
+                ).scalars().all()
+            }
+
+        invoices_map: Dict[str, Invoice] = {}
+        customers_map: Dict[str, Customer] = {}
+        if invoice_ids:
+            invs = list(
+                (
+                    await db.execute(
+                        select(Invoice).where(Invoice.tenant_id == tenant_id, Invoice.id.in_(invoice_ids))
+                    )
+                ).scalars().all()
+            )
+            invoices_map = {inv.id: inv for inv in invs}
+            cust_ids = {inv.customer_id for inv in invs if inv.customer_id}
+            if cust_ids:
+                customers_map = {
+                    c.id: c
+                    for c in (
+                        await db.execute(
+                            select(Customer).where(Customer.tenant_id == tenant_id, Customer.id.in_(cust_ids))
+                        )
+                    ).scalars().all()
+                }
+
+        bank_tx_map: Dict[str, BankTransaction] = {}
+        if bank_tx_ids:
+            bank_tx_map = {
+                b.id: b
+                for b in (
+                    await db.execute(
+                        select(BankTransaction).where(
+                            BankTransaction.tenant_id == tenant_id,
+                            BankTransaction.id.in_(bank_tx_ids),
+                        )
+                    )
+                ).scalars().all()
+            }
+
+        hydrated: List[Dict[str, Any]] = []
+        for ex in exceptions:
+            pay = payments_map.get(ex.payment_id) if ex.payment_id else None
+            sugg_inv = invoices_map.get(ex.suggested_invoice_id) if ex.suggested_invoice_id else None
+            sugg_cust = customers_map.get(sugg_inv.customer_id) if sugg_inv else None
+            btx = bank_tx_map.get(ex.bank_transaction_id) if ex.bank_transaction_id else None
+
+            hydrated.append({
+                "id": ex.id,
+                "tenant_id": ex.tenant_id,
+                "run_id": ex.run_id,
+                "payment_id": ex.payment_id,
+                "bank_transaction_id": ex.bank_transaction_id,
+                "reason": ex.reason,
+                "outcome": ex.outcome,
+                "suggested_invoice_id": ex.suggested_invoice_id,
+                "suggested_rule": ex.suggested_rule,
+                "confidence_score": ex.confidence_score,
+                "match_reasons": ex.match_reasons,
+                "details": ex.details,
+                "status": ex.status,
+                "resolution_notes": ex.resolution_notes,
+                "resolved_by": ex.resolved_by,
+                "resolved_at": ex.resolved_at,
+                "created_at": ex.created_at,
+                "payment_amount": pay.amount if pay else None,
+                "payment_unallocated_amount": pay.unallocated_amount if pay else None,
+                "payment_reference": pay.provider_reference if pay else None,
+                "payment_provider": pay.provider if pay else None,
+                "payment_sender_phone": pay.sender_phone if pay else None,
+                "payment_sender_name": pay.sender_name if pay else None,
+                "payment_account_reference": pay.account_reference if pay else None,
+                "payment_date": pay.payment_date if pay else None,
+                "suggested_invoice_number": sugg_inv.invoice_number if sugg_inv else None,
+                "suggested_customer_name": sugg_cust.name if sugg_cust else None,
+                "suggested_invoice_balance_due": sugg_inv.balance_due if sugg_inv else None,
+                "bank_tx_reference": btx.reference if btx else None,
+                "bank_tx_amount": btx.amount if btx else None,
+                "bank_tx_description": btx.description if btx else None,
+            })
+        return hydrated
+
+    @classmethod
+    async def hydrate_matches(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        matches: List[ReconciliationMatch],
+    ) -> List[Dict[str, Any]]:
+        """Batch-hydrates invoice_number and payment_reference for matches list UI."""
+        if not matches:
+            return []
+        inv_ids = {m.invoice_id for m in matches if m.invoice_id}
+        pay_ids = {m.payment_id for m in matches if m.payment_id}
+
+        inv_nums: Dict[str, str] = {}
+        if inv_ids:
+            inv_nums = {
+                inv.id: inv.invoice_number
+                for inv in (
+                    await db.execute(
+                        select(Invoice).where(Invoice.tenant_id == tenant_id, Invoice.id.in_(inv_ids))
+                    )
+                ).scalars().all()
+            }
+        pay_refs: Dict[str, str] = {}
+        if pay_ids:
+            pay_refs = {
+                p.id: p.provider_reference
+                for p in (
+                    await db.execute(
+                        select(Payment).where(Payment.tenant_id == tenant_id, Payment.id.in_(pay_ids))
+                    )
+                ).scalars().all()
+            }
+
+        return [
+            {
+                "id": m.id,
+                "tenant_id": m.tenant_id,
+                "run_id": m.run_id,
+                "payment_id": m.payment_id,
+                "invoice_id": m.invoice_id,
+                "bank_transaction_id": m.bank_transaction_id,
+                "rule_applied": m.rule_applied,
+                "confidence": m.confidence,
+                "confidence_score": m.confidence_score,
+                "outcome": m.outcome,
+                "journal_entry_id": m.journal_entry_id,
+                "match_reasons": m.match_reasons,
+                "is_late_payment": m.is_late_payment,
+                "time_to_match_seconds": m.time_to_match_seconds,
+                "matched_amount": m.matched_amount,
+                "currency": m.currency,
+                "invoice_number": inv_nums.get(m.invoice_id or ""),
+                "payment_reference": pay_refs.get(m.payment_id or ""),
+                "created_at": m.created_at,
+            }
+            for m in matches
+        ]
+
+    @classmethod
+    async def list_reconciliation_audit_logs(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        limit: int = 50,
+    ) -> List[AuditLog]:
+        """Returns tenant-scoped audit trail entries for reconciliation decisions and runs."""
+        stmt = (
+            select(AuditLog)
+            .where(
+                AuditLog.tenant_id == tenant_id,
+                or_(
+                    AuditLog.action.like("RECONCILIATION%"),
+                    AuditLog.action.like("EOD_SETTLEMENT%"),
+                    AuditLog.resource_type.in_(["reconciliation_exception", "reconciliation_run"]),
+                ),
+            )
+            .order_by(desc(AuditLog.created_at))
+            .limit(limit)
+        )
+        return list((await db.execute(stmt)).scalars().all())

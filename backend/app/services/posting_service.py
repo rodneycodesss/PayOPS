@@ -512,21 +512,21 @@ class PostingService:
         )
 
     @classmethod
-    async def post_reconciliation_allocation(
+    async def post_reconciliation_allocations(
         cls,
         db: AsyncSession,
         tenant_id: str,
         payment: Payment,
-        invoice: Invoice,
-        match_id: str,
-        allocation_amount: Decimal,
+        invoice_allocations: List[Tuple[Invoice, Decimal]],
+        reference_id: str,
+        reference_type: str = "RECONCILIATION_MATCH",
         overpayment_credited: Decimal = Decimal("0.00"),
         user_id: Optional[str] = None,
         commit: bool = False,
     ) -> Optional[JournalEntry]:
         """
         Posts balanced double-entry ledger lines inside the caller's DB transaction
-        for a payment-to-invoice match (including overpayment credit liability 2110).
+        for single or split payment-to-invoice allocations (including overpayment 2110).
         If an earlier Tuma webhook clearing journal already posted DR 1010 / CR 1200
         for payment.provider_reference, creates an adjusting reclassification for
         any overpayment rather than mutating or double-posting.
@@ -549,6 +549,9 @@ class PostingService:
             if isinstance(payment.payment_date, datetime)
             else payment.payment_date
         )
+        inv_labels = ", ".join(inv.invoice_number for inv, _ in invoice_allocations[:3])
+        if len(invoice_allocations) > 3:
+            inv_labels = f"{inv_labels} (+{len(invoice_allocations) - 3} more)"
 
         if prior_journal:
             if overpayment_credited > Decimal("0.00"):
@@ -557,11 +560,11 @@ class PostingService:
                     tenant_id=tenant_id,
                     entry_date=entry_date,
                     narration=(
-                        f"Overpayment credit reclassification for {invoice.invoice_number} "
+                        f"Overpayment credit reclassification for {inv_labels} "
                         f"({payment.provider_reference})"
                     ),
                     reference_type="OVERPAYMENT_ADJUSTMENT",
-                    reference_id=match_id,
+                    reference_id=reference_id,
                     lines=[
                         LedgerLineCreate(
                             account_code="1200",
@@ -584,7 +587,8 @@ class PostingService:
         clearing_account = (
             "1010" if payment.provider in ("TUMA", "TUMA_MPESA", "DARAJA") else "1020"
         )
-        total_debit = allocation_amount + overpayment_credited
+        total_allocated = sum((amt for _, amt in invoice_allocations), Decimal("0.00"))
+        total_debit = total_allocated + overpayment_credited
         if total_debit <= Decimal("0.00"):
             return None
 
@@ -596,15 +600,16 @@ class PostingService:
                 description=f"Reconciled receipt via {payment.provider} ({payment.provider_reference})",
             ),
         ]
-        if allocation_amount > Decimal("0.00"):
-            lines.append(
-                LedgerLineCreate(
-                    account_code="1200",
-                    entry_type="CREDIT",
-                    amount=allocation_amount,
-                    description=f"Settlement of {invoice.invoice_number} ({payment.provider_reference})",
+        for inv, alloc_amt in invoice_allocations:
+            if alloc_amt > Decimal("0.00"):
+                lines.append(
+                    LedgerLineCreate(
+                        account_code="1200",
+                        entry_type="CREDIT",
+                        amount=alloc_amt,
+                        description=f"Settlement of {inv.invoice_number} ({payment.provider_reference})",
+                    )
                 )
-            )
         if overpayment_credited > Decimal("0.00"):
             lines.append(
                 LedgerLineCreate(
@@ -619,10 +624,36 @@ class PostingService:
             db=db,
             tenant_id=tenant_id,
             entry_date=entry_date,
-            narration=f"Reconciliation allocation {invoice.invoice_number} ({payment.provider_reference})",
-            reference_type="RECONCILIATION_MATCH",
-            reference_id=match_id,
+            narration=f"Reconciliation allocation {inv_labels} ({payment.provider_reference})",
+            reference_type=reference_type,
+            reference_id=reference_id,
             lines=lines,
+            user_id=user_id,
+            commit=commit,
+        )
+
+    @classmethod
+    async def post_reconciliation_allocation(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        payment: Payment,
+        invoice: Invoice,
+        match_id: str,
+        allocation_amount: Decimal,
+        overpayment_credited: Decimal = Decimal("0.00"),
+        user_id: Optional[str] = None,
+        commit: bool = False,
+    ) -> Optional[JournalEntry]:
+        """Single-invoice convenience wrapper around post_reconciliation_allocations."""
+        return await cls.post_reconciliation_allocations(
+            db=db,
+            tenant_id=tenant_id,
+            payment=payment,
+            invoice_allocations=[(invoice, allocation_amount)],
+            reference_id=match_id,
+            reference_type="RECONCILIATION_MATCH",
+            overpayment_credited=overpayment_credited,
             user_id=user_id,
             commit=commit,
         )
