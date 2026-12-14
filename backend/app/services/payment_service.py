@@ -148,6 +148,21 @@ class PaymentService:
         Tuma Gateway (direct bank settlement) or Safaricom Daraja (Paybill / Till),
         and creates an INITIATED payment record.
         """
+        from app.services.trial_service import TrialService
+
+        allowed, collected, cap, reason = await TrialService.check_collection_allowed(
+            db, tenant_id, request.amount
+        )
+        if not allowed:
+            if reason == "TRIAL_EXPIRED":
+                raise ValueError(
+                    "Your 14-day free trial has expired. Please activate a subscription plan to continue collecting."
+                )
+            raise ValueError(
+                f"Trial collection cap of KSh {cap:,.2f} reached (total collected: KSh {collected:,.2f}). "
+                "Please upgrade to a production subscription to continue collecting."
+            )
+
         requested_provider = (request.provider or "").upper()
         use_daraja = requested_provider in ("DARAJA", "DARAJA_PAYBILL", "DARAJA_TILL")
 

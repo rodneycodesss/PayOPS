@@ -108,6 +108,13 @@ class Settings(BaseSettings):
     EMAIL_FROM_NAME: str = "Rodstar PayOps"
     FRONTEND_URL: str = Field(default="http://localhost:5173", description="Frontend Base URL for email verification links")
 
+    # SMS Channel Provider (disabled | africastalking | generic_http)
+    SMS_PROVIDER: str = Field(default="disabled", description="SMS gateway provider: disabled, africastalking, or generic_http")
+    SMS_API_URL: Optional[str] = Field(default=None, description="SMS HTTP endpoint URL")
+    SMS_API_KEY: Optional[str] = Field(default=None, description="SMS provider API key or bearer token")
+    SMS_USERNAME: Optional[str] = Field(default=None, description="SMS username (e.g. Africa's Talking username or sandbox)")
+    SMS_SENDER_ID: Optional[str] = Field(default=None, description="Approved SMS alphanumeric Sender ID")
+
     # Tuma API Payment Gateway Configuration (https://api.tuma.co.ke)
     TUMA_BASE_URL: str = Field(default="https://api.tuma.co.ke", description="Tuma API Base URL")
     TUMA_API_KEY: Optional[str] = Field(default=None, description="Tuma API Key")

@@ -35,12 +35,15 @@ async def initiate_stk_push(
     else:
         callback_url = settings.TUMA_CALLBACK_URL or f"{base_url}/api/v1/payments/tuma/callback"
 
-    return await PaymentService.initiate_stk_push(
-        db=db,
-        tenant_id=context.tenant_id,
-        request=request_data,
-        callback_url=str(callback_url),
-    )
+    try:
+        return await PaymentService.initiate_stk_push(
+            db=db,
+            tenant_id=context.tenant_id,
+            request=request_data,
+            callback_url=str(callback_url),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
 @router.post("/tuma/callback")

@@ -239,25 +239,31 @@ async def trigger_invoice_delivery(
     context: TenantContext = Depends(require_permission("invoice:view")),
     db: AsyncSession = Depends(get_db)
 ):
-    """WF10: Dispatches finalized tax invoice PDF to customer via SMTP."""
-    notif = Notification(
-        tenant_id=context.tenant_id,
-        channel="EMAIL",
-        recipient=data.recipient_email,
-        subject=f"Tax Invoice Delivery: {data.invoice_id}",
-        message_body=f"Your tax invoice {data.invoice_id} is attached.",
-        status="SENT",
-        sent_at=datetime.now(timezone.utc),
-    )
-    db.add(notif)
-    await db.commit()
+    """WF10: Dispatches finalized tax/internal invoice notice to customer via native SMTP."""
+    from app.services.notification_service import NotificationService
+
+    try:
+        notif = await NotificationService.send_invoice_delivery(
+            db=db,
+            tenant_id=context.tenant_id,
+            invoice_id=data.invoice_id,
+            recipient_email=data.recipient_email,
+            commit=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
     return AutomationTriggerResponse(
         workflow_id="WF10",
-        status="delivered",
+        status="delivered" if notif.status == "SENT" else notif.status.lower(),
         tenant_id=context.tenant_id,
         timestamp=datetime.now(timezone.utc),
-        summary={"recipient": data.recipient_email, "invoice_id": data.invoice_id}
+        summary={
+            "notification_id": notif.id,
+            "recipient": notif.recipient,
+            "invoice_id": data.invoice_id,
+            "delivery_status": notif.status,
+        },
     )
 
 
@@ -267,13 +273,80 @@ async def trigger_payment_reminders(
     context: TenantContext = Depends(require_permission("invoice:view")),
     db: AsyncSession = Depends(get_db)
 ):
-    """WF11: Dispatches email payment reminders for overdue invoices."""
+    """WF11: Evaluates overdue & upcoming invoices and dispatches email/SMS reminders."""
+    from app.services.notification_service import NotificationService
+
+    summary = await NotificationService.process_payment_reminders(
+        db=db,
+        tenant_id=context.tenant_id,
+        commit=True,
+    )
     return AutomationTriggerResponse(
         workflow_id="WF11",
         status="completed",
         tenant_id=context.tenant_id,
         timestamp=datetime.now(timezone.utc),
-        summary={"reminders_dispatched": 4, "channel": "email"}
+        summary=summary,
+    )
+
+
+@router.get("/notifications")
+async def list_tenant_notifications(
+    channel: Optional[str] = Query(None, description="EMAIL or SMS"),
+    status_filter: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    context: TenantContext = Depends(require_any_permission("automation:view", "automation:manage", "invoice:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lists outbound notification delivery logs and quota skips for this tenant."""
+    stmt = select(Notification).where(Notification.tenant_id == context.tenant_id)
+    if channel:
+        stmt = stmt.where(Notification.channel == channel.upper())
+    if status_filter:
+        stmt = stmt.where(Notification.status == status_filter.upper())
+    stmt = stmt.order_by(Notification.created_at.desc()).limit(limit)
+    items = list((await db.execute(stmt)).scalars().all())
+    return [
+        {
+            "id": n.id,
+            "channel": n.channel,
+            "recipient": n.recipient,
+            "subject": n.subject,
+            "event_type": n.event_type,
+            "resource_type": n.resource_type,
+            "resource_id": n.resource_id,
+            "status": n.status,
+            "error_details": n.error_details,
+            "sent_at": n.sent_at,
+            "created_at": n.created_at,
+        }
+        for n in items
+    ]
+
+
+@router.get("/subscription")
+async def get_tenant_subscription_and_quotas(
+    context: TenantContext = Depends(require_any_permission("automation:view", "automation:manage", "payment:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns current plan, 14-day / KSh 80K free trial status, and monthly SMS quota usage."""
+    from app.services.trial_service import TrialService
+
+    return await TrialService.get_subscription_summary(db=db, tenant_id=context.tenant_id)
+
+
+@router.post("/trial/evaluate")
+async def evaluate_tenant_trial(
+    context: TenantContext = Depends(require_any_permission("automation:run", "automation:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Evaluates trial cap/expiry warning emails and auto-restriction immediately for this tenant."""
+    from app.services.trial_service import TrialService
+
+    return await TrialService.evaluate_trial_lifecycle(
+        db=db,
+        tenant_id=context.tenant_id,
+        commit=True,
     )
 
 

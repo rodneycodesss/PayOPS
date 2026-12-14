@@ -127,7 +127,8 @@ class WebhookIngestService:
         commit: bool = False,
     ) -> None:
         """
-        Idempotently queues an automatic reconciliation job when a payment settles SUCCEEDED.
+        Idempotently queues automatic reconciliation and payment confirmation
+        notification jobs when a payment settles SUCCEEDED.
         """
         try:
             await JobQueueService.enqueue_job(
@@ -137,6 +138,15 @@ class WebhookIngestService:
                 tenant_id=tenant_id,
                 idempotency_key=f"recon:payment:{payment_id}",
                 priority=50,
+                commit=False,
+            )
+            await JobQueueService.enqueue_job(
+                db=db,
+                job_type="notifications.payment_confirmation",
+                payload={"payment_id": payment_id},
+                tenant_id=tenant_id,
+                idempotency_key=f"notify:pay_confirm:{payment_id}",
+                priority=60,
                 commit=commit,
             )
         except Exception as exc:

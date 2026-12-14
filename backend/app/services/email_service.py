@@ -73,6 +73,29 @@ class EmailService:
             return True
         return await asyncio.to_thread(cls._send_sync, to_email, subject, html_body, text_body)
 
+    @classmethod
+    async def send_transactional_email(
+        cls,
+        to_email: str,
+        subject: str,
+        badge: str,
+        title: str,
+        description: str,
+        body_html: str,
+        text_body: str,
+        footer_html: Optional[str] = None,
+    ) -> bool:
+        """Renders and delivers a branded Rodstar PayOps transactional email via SMTP."""
+        rendered_html = cls._render_branded_email(
+            subject=subject,
+            badge=badge,
+            title=title,
+            description=description,
+            body_html=body_html,
+            footer_html=footer_html or "<p style='margin: 0;'>Automated notification from Rodstar PayOps.</p>",
+        )
+        return await cls.send_email(to_email, subject, rendered_html, text_body)
+
     @staticmethod
     def _render_branded_email(
         subject: str,

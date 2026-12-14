@@ -229,7 +229,10 @@ class AuthService:
                 db.add(tax)
 
         from app.automation.queue_service import JobQueueService
+        from app.services.trial_service import TrialService
+
         await JobQueueService.ensure_tenant_defaults(db, tenant_id, commit=False)
+        await TrialService.ensure_subscription(db, tenant_id, commit=False)
         await db.flush()
 
     @staticmethod

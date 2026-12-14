@@ -64,6 +64,27 @@ DEFAULT_TENANT_RULES: List[Dict[str, Any]] = [
         "is_enabled": True,
         "config_json": {"cron": "0 22 * * *"},
     },
+    {
+        "rule_key": "payment_reminders",
+        "name": "Payment Reminders & Overdue Follow-Ups",
+        "description": "Sends upcoming due-date reminders and overdue notices via Email (always) and SMS (paid plans).",
+        "job_type": "notifications.payment_reminders",
+        "is_enabled": True,
+        "config_json": {
+            "days_before_due": [3, 1],
+            "overdue_cadence_days": [1, 7, 14, 30],
+            "send_sms_on_paid_plan": True,
+            "cron": "0 8 * * *",
+        },
+    },
+    {
+        "rule_key": "trial_lifecycle",
+        "name": "Free Trial Usage & Expiry Guard",
+        "description": "Checks 14-day / KSh 80,000 trial caps, emails warnings, and restricts expired trials.",
+        "job_type": "trial.lifecycle_check",
+        "is_enabled": True,
+        "config_json": {"warning_volume_ratio": 0.80, "warning_days_left": 3, "cron": "0 */6 * * *"},
+    },
 ]
 
 DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
@@ -110,6 +131,24 @@ DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
         "job_type": "reconciliation.eod_settlement",
         "cron_expression": "0 22 * * *",
         "payload": {},
+        "is_active": True,
+    },
+    {
+        "task_key": "payment_reminders_daily",
+        "name": "Daily Payment Reminders & Overdue Notices",
+        "description": "Sends pre-due and overdue invoice reminders on tenant-configured cadence.",
+        "job_type": "notifications.payment_reminders",
+        "cron_expression": "0 8 * * *",
+        "payload": {},
+        "is_active": True,
+    },
+    {
+        "task_key": "trial_lifecycle_monitor",
+        "name": "Free Trial Usage & Expiry Evaluation",
+        "description": "Evaluates 14-day / KSh 80,000 free trial limits, warning emails, and auto-restriction.",
+        "job_type": "trial.lifecycle_check",
+        "cron_expression": "0 */6 * * *",
+        "payload": {"check_warnings": True},
         "is_active": True,
     },
 ]

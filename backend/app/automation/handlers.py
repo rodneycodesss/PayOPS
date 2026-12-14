@@ -37,6 +37,18 @@ class EodSettlementPayload(BaseModel):
     target_date: Optional[str] = Field(default=None, max_length=10)
 
 
+class PaymentConfirmationPayload(BaseModel):
+    payment_id: str = Field(..., min_length=1, max_length=64)
+
+
+class PaymentRemindersPayload(BaseModel):
+    as_of_date: Optional[str] = Field(default=None, max_length=10)
+
+
+class TrialLifecyclePayload(BaseModel):
+    check_warnings: bool = Field(default=True)
+
+
 @job_registry.register(
     job_type="system.heartbeat",
     payload_model=HeartbeatPayload,
@@ -179,4 +191,74 @@ async def handle_eod_settlement_reconciliation(
         user_id=ctx.job.created_by,
     )
     log_structured(ctx.logger, logging.INFO, "handler_eod_settlement_completed", job_id=ctx.job.id, **result)
+    return result
+
+
+@job_registry.register(
+    job_type="notifications.payment_confirmation",
+    payload_model=PaymentConfirmationPayload,
+    description="Sends email payment confirmation (always) and plan/quota-gated SMS receipt.",
+    default_max_attempts=4,
+    default_backoff_seconds=30,
+    tenant_scoped=True,
+)
+async def handle_payment_confirmation_notification(
+    ctx: JobExecutionContext, payload: PaymentConfirmationPayload
+) -> Dict[str, Any]:
+    from app.services.notification_service import NotificationService
+
+    result = await NotificationService.send_payment_confirmation(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        payment_id=payload.payment_id,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_payment_confirmation_sent", job_id=ctx.job.id, **result)
+    return result
+
+
+@job_registry.register(
+    job_type="notifications.payment_reminders",
+    payload_model=PaymentRemindersPayload,
+    description="Dispatches tenant-configurable due-date payment reminders and overdue follow-ups.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_payment_reminders(
+    ctx: JobExecutionContext, payload: PaymentRemindersPayload
+) -> Dict[str, Any]:
+    from datetime import date
+    from app.services.notification_service import NotificationService
+
+    parsed_date = date.fromisoformat(payload.as_of_date) if payload.as_of_date else None
+    result = await NotificationService.process_payment_reminders(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        as_of_date=parsed_date,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_payment_reminders_completed", job_id=ctx.job.id, **result)
+    return result
+
+
+@job_registry.register(
+    job_type="trial.lifecycle_check",
+    payload_model=TrialLifecyclePayload,
+    description="Monitors 14-day / KSh 80,000 free trial thresholds, sends warning emails, and auto-restricts.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_trial_lifecycle_check(
+    ctx: JobExecutionContext, payload: TrialLifecyclePayload
+) -> Dict[str, Any]:
+    from app.services.trial_service import TrialService
+
+    result = await TrialService.evaluate_trial_lifecycle(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_trial_lifecycle_completed", job_id=ctx.job.id, **result)
     return result

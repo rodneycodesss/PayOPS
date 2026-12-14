@@ -42,23 +42,18 @@ class TumaCollectionService:
         cls, db: AsyncSession, tenant_id: str, new_amount: Decimal
     ) -> Tuple[bool, Decimal, Decimal]:
         """
-        Enforces server-side trial collection cap (KSh 80,000) and expiration.
+        Enforces server-side 14-day / KSh 80,000 trial limits while exempting
+        active paid subscription plans.
         Returns: (is_allowed, total_collected, cap_limit)
         """
-        cap = cls.DEFAULT_TRIAL_COLLECTION_CAP
-        stmt = (
-            select(func.coalesce(func.sum(Collection.amount), Decimal("0.00")))
-            .where(
-                Collection.tenant_id == tenant_id,
-                Collection.status.in_(["CLEARED", "MATCHED", "PARTIALLY_MATCHED"]),
-            )
-        )
-        res = await db.execute(stmt)
-        total_collected = Decimal(str(res.scalar() or "0.00"))
+        from app.services.trial_service import TrialService
 
-        if total_collected + new_amount > cap:
-            return False, total_collected, cap
-        return True, total_collected, cap
+        allowed, total_collected, cap, _reason = await TrialService.check_collection_allowed(
+            db=db,
+            tenant_id=tenant_id,
+            new_amount=new_amount,
+        )
+        return allowed, total_collected, cap
 
     @classmethod
     async def initiate_collection_request(
@@ -78,8 +73,16 @@ class TumaCollectionService:
         if amount <= Decimal("0.00"):
             raise ValueError("Payment amount must be greater than zero.")
 
-        allowed, collected, cap = await cls.check_trial_collection_limit(db, tenant_id, amount)
+        from app.services.trial_service import TrialService
+
+        allowed, collected, cap, reason = await TrialService.check_collection_allowed(
+            db, tenant_id, amount
+        )
         if not allowed:
+            if reason == "TRIAL_EXPIRED":
+                raise ValueError(
+                    "Your 14-day free trial has expired. Please activate a subscription plan to continue collecting."
+                )
             raise ValueError(
                 f"Trial collection cap of KSh {cap:,.2f} reached (total collected: KSh {collected:,.2f}). "
                 "Please upgrade to a production subscription to continue collecting."
