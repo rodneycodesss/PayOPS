@@ -154,13 +154,14 @@ class PaymentService:
             db, tenant_id, request.amount
         )
         if not allowed:
-            if reason == "TRIAL_EXPIRED":
-                raise ValueError(
-                    "Your 14-day free trial has expired. Please activate a subscription plan to continue collecting."
-                )
+            sub = await TrialService.ensure_subscription(db, tenant_id, commit=False)
             raise ValueError(
-                f"Trial collection cap of KSh {cap:,.2f} reached (total collected: KSh {collected:,.2f}). "
-                "Please upgrade to a production subscription to continue collecting."
+                TrialService.format_collection_block_message(
+                    reason=reason,
+                    collected=collected,
+                    cap=cap,
+                    plan_code=sub.plan_code,
+                )
             )
 
         requested_provider = (request.provider or "").upper()

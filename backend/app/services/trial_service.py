@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.automation.cron_utils import ensure_utc
 from app.automation.registry import get_structured_logger, log_structured
-from app.core.plans import get_plan_definition
+from app.core.plans import get_next_upgrade_plan, get_plan_definition
 from app.models.notifications import Notification
 from app.models.payments import Payment
 from app.models.subscriptions import SmsUsageMonthly, TenantSubscription
@@ -70,29 +70,67 @@ class TrialService:
         return sub
 
     @staticmethod
+    def month_bounds_utc(
+        period_ym: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[str, datetime, datetime]:
+        ref = ensure_utc(now_utc) or datetime.now(timezone.utc)
+        if period_ym:
+            parts = period_ym.strip().split("-")
+            year, month = int(parts[0]), int(parts[1])
+        else:
+            year, month = ref.year, ref.month
+        start = datetime(year, month, 1, tzinfo=timezone.utc)
+        end = (
+            datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+            if month == 12
+            else datetime(year, month + 1, 1, tzinfo=timezone.utc)
+        )
+        return f"{year:04d}-{month:02d}", start, end
+
+    @staticmethod
     def get_effective_sms_quota(sub: TenantSubscription) -> int:
         """Free trial / non-active subscriptions get 0 SMS (email only)."""
         plan = get_plan_definition(sub.plan_code)
-        if not plan.is_paid or sub.status not in ("ACTIVE",):
+        if not plan.is_paid or sub.status not in ("ACTIVE", "PAST_DUE"):
             return 0
         if sub.sms_quota_override is not None:
             return max(0, int(sub.sms_quota_override))
         return plan.monthly_sms_quota
 
     @classmethod
-    async def get_trial_processed_volume(cls, db: AsyncSession, tenant_id: str) -> Decimal:
+    async def get_processed_volume(
+        cls,
+        db: AsyncSession,
+        tenant_id: str,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+    ) -> Decimal:
         """
-        Calculates total settled collections volume without double-counting Tuma
-        collections synced into Payment rows.
+        Calculates settled collections volume (all-time or within [start_dt, end_dt))
+        without double-counting Tuma collections synced into Payment rows.
         """
+        coll_conds = [
+            Collection.tenant_id == tenant_id,
+            Collection.status.in_(["CLEARED", "MATCHED", "PARTIALLY_MATCHED"]),
+        ]
+        pay_conds = [
+            Payment.tenant_id == tenant_id,
+            Payment.status == "SUCCEEDED",
+            Payment.provider != "TUMA",
+        ]
+        if start_dt is not None:
+            coll_conds.append(Collection.created_at >= ensure_utc(start_dt))
+            pay_conds.append(Payment.payment_date >= ensure_utc(start_dt))
+        if end_dt is not None:
+            coll_conds.append(Collection.created_at < ensure_utc(end_dt))
+            pay_conds.append(Payment.payment_date < ensure_utc(end_dt))
+
         tuma_coll_sum = Decimal(
             str(
                 (
                     await db.execute(
-                        select(func.coalesce(func.sum(Collection.amount), Decimal("0.00"))).where(
-                            Collection.tenant_id == tenant_id,
-                            Collection.status.in_(["CLEARED", "MATCHED", "PARTIALLY_MATCHED"]),
-                        )
+                        select(func.coalesce(func.sum(Collection.amount), Decimal("0.00"))).where(*coll_conds)
                     )
                 ).scalar_one()
             )
@@ -101,16 +139,17 @@ class TrialService:
             str(
                 (
                     await db.execute(
-                        select(func.coalesce(func.sum(Payment.amount), Decimal("0.00"))).where(
-                            Payment.tenant_id == tenant_id,
-                            Payment.status == "SUCCEEDED",
-                            Payment.provider != "TUMA",
-                        )
+                        select(func.coalesce(func.sum(Payment.amount), Decimal("0.00"))).where(*pay_conds)
                     )
                 ).scalar_one()
             )
         )
         return tuma_coll_sum + non_tuma_pay_sum
+
+    @classmethod
+    async def get_trial_processed_volume(cls, db: AsyncSession, tenant_id: str) -> Decimal:
+        """All-time settled volume across collections & non-Tuma payments for free-trial gating."""
+        return await cls.get_processed_volume(db, tenant_id)
 
     @classmethod
     async def _send_trial_email_once(
@@ -210,6 +249,39 @@ class TrialService:
             details={"reason": reason, "processed_kes": str(processed), "cap_kes": str(sub.trial_collection_cap_kes)},
         )
 
+    @staticmethod
+    def format_collection_block_message(
+        reason: Optional[str],
+        collected: Decimal,
+        cap: Decimal,
+        plan_code: Optional[str] = None,
+    ) -> str:
+        if reason == "TRIAL_EXPIRED":
+            return "Your 14-day free trial has expired. Please activate a subscription plan to continue collecting."
+        if reason == "SUBSCRIPTION_PAYMENT_FAILED":
+            return (
+                "Your subscription is temporarily restricted due to an overdue billing invoice. "
+                "Please settle your subscription invoice in Settings -> Billing to resume collections."
+            )
+        if reason == "PLAN_VOLUME_LIMIT_REACHED":
+            plan = get_plan_definition(plan_code)
+            nxt = get_next_upgrade_plan(plan.code)
+            nxt_note = (
+                f" Upgrade to {nxt.display_name} (KSh {nxt.monthly_price_kes:,.0f}/mo) in Settings -> Billing to raise your monthly limit."
+                if nxt
+                else " Upgrade your plan in Settings -> Billing."
+            )
+            return (
+                f"Monthly volume limit of KSh {cap:,.2f} on {plan.display_name} reached "
+                f"(processed this month: KSh {collected:,.2f}).{nxt_note}"
+            )
+        if reason in ("TRIAL_RESTRICTED", "SUBSCRIPTION_CANCELLED"):
+            return "Collections are currently restricted for your subscription. Please review your plan in Settings -> Billing."
+        return (
+            f"Trial collection cap of KSh {cap:,.2f} reached (total collected: KSh {collected:,.2f}). "
+            "Please upgrade to a production subscription to continue collecting."
+        )
+
     @classmethod
     async def check_collection_allowed(
         cls,
@@ -218,19 +290,29 @@ class TrialService:
         new_amount: Decimal,
     ) -> Tuple[bool, Decimal, Decimal, Optional[str]]:
         """
-        Enforces server-side 14-day / KSh 80,000 trial limits while permitting
-        collections on active paid plans.
+        Enforces server-side 14-day / KSh 80,000 free trial limits, subscription status
+        (including dunning restrictions), and paid-plan monthly volume limits (e.g. Starter 100K).
         """
         sub = await cls.ensure_subscription(db, tenant_id, commit=False)
-        processed = await cls.get_trial_processed_volume(db, tenant_id)
-        cap = sub.trial_collection_cap_kes
+        plan = get_plan_definition(sub.plan_code)
         now_utc = datetime.now(timezone.utc)
+        ym, m_start, m_end = cls.month_bounds_utc(now_utc=now_utc)
 
         if sub.status == "RESTRICTED":
-            return False, processed, cap, sub.restriction_reason or "TRIAL_RESTRICTED"
+            if plan.is_paid:
+                used = await cls.get_processed_volume(db, tenant_id, start_dt=m_start, end_dt=m_end)
+                cap_val = plan.monthly_volume_limit_kes or Decimal("0.00")
+            else:
+                used = await cls.get_trial_processed_volume(db, tenant_id)
+                cap_val = sub.trial_collection_cap_kes
+            return False, used, cap_val, sub.restriction_reason or "TRIAL_RESTRICTED"
 
-        plan = get_plan_definition(sub.plan_code)
+        if sub.status == "CANCELLED":
+            return False, Decimal("0.00"), Decimal("0.00"), "SUBSCRIPTION_CANCELLED"
+
         if not plan.is_paid or sub.status == "TRIALING":
+            processed = await cls.get_trial_processed_volume(db, tenant_id)
+            cap = sub.trial_collection_cap_kes
             ends_at = ensure_utc(sub.trial_ends_at)
             tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
             if now_utc >= ends_at:
@@ -245,8 +327,38 @@ class TrialService:
 
             if processed + new_amount > cap:
                 return False, processed, cap, "TRIAL_CAP_WOULD_EXCEED"
+            return True, processed, cap, None
 
-        return True, processed, cap, None
+        # Active / Past-Due paid plan monthly volume metering
+        monthly_used = await cls.get_processed_volume(db, tenant_id, start_dt=m_start, end_dt=m_end)
+        monthly_limit = plan.monthly_volume_limit_kes
+        if monthly_limit is not None and (monthly_used >= monthly_limit or (monthly_used + new_amount) > monthly_limit):
+            from app.services.billing_service import BillingService
+
+            next_plan = get_next_upgrade_plan(plan.code)
+            await BillingService.ensure_upgrade_prompt(
+                db=db,
+                tenant_id=tenant_id,
+                trigger_reason="MONTHLY_VOLUME_EXCEEDED",
+                current_plan_code=plan.code,
+                recommended_plan_code=next_plan.code if next_plan else plan.code,
+                message=(
+                    f"Monthly volume limit of KSh {monthly_limit:,.2f} on {plan.display_name} exceeded "
+                    f"(used: KSh {monthly_used:,.2f}, attempted: KSh {new_amount:,.2f})."
+                ),
+                period_ym=ym,
+                metadata={
+                    "monthly_used_kes": str(monthly_used),
+                    "monthly_limit_kes": str(monthly_limit),
+                    "attempted_amount_kes": str(new_amount),
+                },
+                send_email=True,
+                commit=False,
+            )
+            await db.commit()
+            return False, monthly_used, monthly_limit, "PLAN_VOLUME_LIMIT_REACHED"
+
+        return True, monthly_used, (monthly_limit or Decimal("0.00")), None
 
     @classmethod
     async def evaluate_trial_lifecycle(
@@ -389,7 +501,8 @@ class TrialService:
         ends_at = ensure_utc(sub.trial_ends_at)
         days_remaining = max(0, (ends_at.date() - now_utc.date()).days) if not plan.is_paid else 0
 
-        period_ym = now_utc.strftime("%Y-%m")
+        period_ym, m_start, m_end = cls.month_bounds_utc(now_utc=now_utc)
+        monthly_volume_used = await cls.get_processed_volume(db, tenant_id, start_dt=m_start, end_dt=m_end)
         sms_usage = (
             await db.execute(
                 select(SmsUsageMonthly).where(
@@ -406,11 +519,18 @@ class TrialService:
             "plan_name": plan.display_name,
             "status": sub.status,
             "is_paid": plan.is_paid,
+            "monthly_price_kes": str(plan.monthly_price_kes),
+            "monthly_volume_used_kes": str(monthly_volume_used),
+            "monthly_volume_limit_kes": (
+                str(plan.monthly_volume_limit_kes) if plan.monthly_volume_limit_kes is not None else None
+            ),
             "trial_ends_at": sub.trial_ends_at.isoformat(),
             "trial_days_remaining": days_remaining,
             "trial_processed_kes": str(processed),
             "trial_cap_kes": str(sub.trial_collection_cap_kes),
             "restriction_reason": sub.restriction_reason,
+            "current_period_start": sub.current_period_start.isoformat() if sub.current_period_start else None,
+            "current_period_end": sub.current_period_end.isoformat() if sub.current_period_end else None,
             "sms_period_ym": period_ym,
             "sms_used_this_month": sms_usage.sms_sent_count if sms_usage else 0,
             "sms_monthly_quota": quota,

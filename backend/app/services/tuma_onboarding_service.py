@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.automation.cron_utils import ensure_utc
 from app.core.config import settings
 from app.core.security import encrypt_secret, decrypt_secret, mask_account, mask_phone
 from app.integrations.tuma.gateway import TumaGateway, TumaHttpGateway
@@ -15,6 +16,7 @@ from app.integrations.tuma.exceptions import (
     TumaRateLimitError,
     TumaNetworkError,
 )
+from app.models.notifications import Notification
 from app.models.tenants import Tenant
 from app.models.users import User
 from app.models.tuma import (
@@ -23,6 +25,7 @@ from app.models.tuma import (
     TumaProvisioningJob,
     IntegrationEvent,
 )
+from app.services.audit_service import AuditService
 
 
 class TumaOnboardingService:
@@ -31,6 +34,8 @@ class TumaOnboardingService:
     Creates child business profile, securely stores envelope-encrypted API key,
     and enables live collections with zero tenant effort.
     """
+
+    MAX_AUTO_PROVISION_ATTEMPTS = 5
 
     @classmethod
     async def get_or_create_child_record(
@@ -331,11 +336,73 @@ class TumaOnboardingService:
             return child
 
         except (TumaAuthError, TumaRateLimitError, TumaNetworkError, TumaError) as net_err:
-            # Transient error -> schedule retry
+            # Transient error -> enqueue durable background retry (or escalate after max retries)
+            now_utc = datetime.now(timezone.utc)
+            if job.attempts >= cls.MAX_AUTO_PROVISION_ATTEMPTS:
+                job.status = "FAILED"
+                job.last_error = str(net_err)
+                job.next_retry_at = None
+                child.status = "needs_action"
+                child.last_error_code = "PROVISIONING_MAX_RETRIES"
+                child.last_error_message = (
+                    f"Automatic gateway provisioning failed after {job.attempts} attempts: {str(net_err)}"
+                )
+                db.add(
+                    IntegrationEvent(
+                        tenant_id=tenant_id,
+                        action="TUMA_CHILD_PROVISIONING_EXHAUSTED",
+                        metadata_json={"job_id": job.id, "attempts": job.attempts, "error": str(net_err)},
+                    )
+                )
+                if tenant and tenant.email:
+                    db.add(
+                        Notification(
+                            tenant_id=tenant_id,
+                            channel="EMAIL",
+                            recipient=tenant.email,
+                            subject="Rodstar PayOps - Payment Gateway Provisioning Action Required",
+                            message_body=child.last_error_message,
+                            event_type="PROVISIONING_ACTION_REQUIRED",
+                            resource_type="tuma_provisioning_job",
+                            resource_id=job.id,
+                            idempotency_key=f"tuma:prov_exhausted:{job.id}:{job.attempts}",
+                            status="PENDING",
+                        )
+                    )
+                await db.commit()
+                return child
+
+            from app.automation.queue_service import JobQueueService
+
+            delay_mins = min(2 ** job.attempts, 60)
+            retry_at = now_utc + timedelta(minutes=delay_mins)
             job.status = "RETRYING"
             job.last_error = str(net_err)
-            job.next_retry_at = datetime.now(timezone.utc) + timedelta(minutes=min(2 ** job.attempts, 60))
-            child.last_error_message = f"Connection error: {str(net_err)}. Retrying shortly."
+            job.next_retry_at = retry_at
+            child.status = "provisioning"
+            child.last_error_message = f"Connection error: {str(net_err)}. Retrying automatically shortly."
+
+            await JobQueueService.enqueue_job(
+                db=db,
+                job_type="tuma.provision_child",
+                payload={"provisioning_job_id": job.id},
+                tenant_id=tenant_id,
+                idempotency_key=f"tuma:prov_retry:{job.id}:attempt:{job.attempts}",
+                run_at=retry_at,
+                commit=False,
+            )
+            db.add(
+                IntegrationEvent(
+                    tenant_id=tenant_id,
+                    action="TUMA_PROVISION_RETRY_SCHEDULED",
+                    metadata_json={
+                        "job_id": job.id,
+                        "attempt": job.attempts,
+                        "next_retry_at": retry_at.isoformat(),
+                        "error": str(net_err),
+                    },
+                )
+            )
             await db.commit()
             return child
 
@@ -362,7 +429,7 @@ class TumaOnboardingService:
         acct_encrypted = encrypt_secret(clean_acct)
         acct_masked = mask_account(clean_acct)
 
-        # Log high-severity audit event
+        # Log high-severity audit event & alert notification
         event = IntegrationEvent(
             tenant_id=tenant_id,
             actor_id=user.id,
@@ -377,6 +444,32 @@ class TumaOnboardingService:
             },
         )
         db.add(event)
+        await AuditService.log_event(
+            db=db,
+            action="SETTLEMENT_CHANGE_REQUESTED",
+            resource_type="tuma_child_account",
+            resource_id=tenant_id,
+            tenant_id=tenant_id,
+            actor_id=user.id,
+            actor_email=user.email,
+            details={"new_bank_name": new_bank_name, "new_account_masked": acct_masked},
+        )
+        db.add(
+            Notification(
+                tenant_id=tenant_id,
+                channel="EMAIL",
+                recipient=user.email,
+                subject="Rodstar PayOps - Settlement Change Request Logged for Security Review",
+                message_body=(
+                    f"Request to update settlement destination to {new_bank_name} ({acct_masked}) "
+                    "was logged for PayOps operations verification."
+                ),
+                event_type="SETTLEMENT_CHANGE_REQUESTED",
+                resource_type="tuma_child_account",
+                resource_id=tenant_id,
+                status="PENDING",
+            )
+        )
         await db.commit()
 
         return {
@@ -388,6 +481,53 @@ class TumaOnboardingService:
             "new_bank_name": new_bank_name,
             "new_account_masked": acct_masked,
         }
+
+    @classmethod
+    async def process_pending_provisioning_retries(
+        cls,
+        db: AsyncSession,
+        tenant_id: Optional[str] = None,
+        gateway: Optional[TumaGateway] = None,
+    ) -> Dict[str, Any]:
+        """
+        Sweeps due RETRYING and stuck PENDING/PROCESSING Tuma child provisioning jobs
+        and retries provisioning safely using stored encrypted settlement details.
+        """
+        now_utc = datetime.now(timezone.utc)
+        stale_cutoff = now_utc - timedelta(minutes=10)
+        stmt = select(TumaProvisioningJob).where(
+            TumaProvisioningJob.status.in_(["PENDING", "PROCESSING", "RETRYING"])
+        )
+        if tenant_id:
+            stmt = stmt.where(TumaProvisioningJob.tenant_id == tenant_id)
+        jobs = list((await db.execute(stmt)).scalars().all())
+
+        summary = {"checked": 0, "retried": 0, "activated": 0, "still_retrying": 0, "needs_action": 0}
+        for job in jobs:
+            summary["checked"] += 1
+            if job.status == "RETRYING":
+                due_at = ensure_utc(job.next_retry_at)
+                if due_at is not None and due_at > now_utc:
+                    continue
+            else:
+                last_touch = ensure_utc(job.updated_at or job.created_at)
+                if last_touch is not None and last_touch > stale_cutoff:
+                    continue
+
+            summary["retried"] += 1
+            child = await cls.provision_child_business(
+                db=db,
+                tenant_id=job.tenant_id,
+                gateway=gateway,
+            )
+            if child.status == "active":
+                summary["activated"] += 1
+            elif child.status == "needs_action":
+                summary["needs_action"] += 1
+            else:
+                summary["still_retrying"] += 1
+
+        return summary
 
     @classmethod
     async def detect_orphaned_accounts(cls, db: AsyncSession) -> List[Dict[str, Any]]:

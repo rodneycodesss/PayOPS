@@ -189,5 +189,11 @@ class Settings(BaseSettings):
     # Base Currency
     DEFAULT_CURRENCY: str = "KES"
 
+    # Optional JSON overrides for subscription plan pricing / monthly volume caps
+    PLAN_PRICING_OVERRIDES_JSON: Optional[str] = Field(
+        default=None,
+        description="Optional JSON map of plan overrides e.g. {'BUSINESS': {'monthly_price_kes': 3499, 'monthly_volume_limit_kes': 500000}}",
+    )
+
 
 settings = Settings()
