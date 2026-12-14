@@ -51,6 +51,19 @@ async def get_onboarding_status(
     return await TumaOnboardingService.get_onboarding_status(db, context.tenant_id)
 
 
+@router.post("/onboarding/retry")
+async def retry_tenant_onboarding_provisioning(
+    context: TenantContext = Depends(require_permission("payment:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Triggers an immediate retry of child business provisioning for this tenant."""
+    child = await TumaOnboardingService.provision_child_business(db, context.tenant_id)
+    return {
+        "child_status": child.status,
+        "status": await TumaOnboardingService.get_onboarding_status(db, context.tenant_id),
+    }
+
+
 @router.get("/banks")
 async def list_available_banks(
     context: TenantContext = Depends(require_permission("payment:view")),

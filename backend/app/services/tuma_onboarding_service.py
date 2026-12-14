@@ -174,6 +174,8 @@ class TumaOnboardingService:
         else:
             job.step = "VALIDATE"
             job.status = "PENDING"
+            job.attempts = 0
+            job.next_retry_at = None
             job.last_error = None
 
         # 4. Audit Log

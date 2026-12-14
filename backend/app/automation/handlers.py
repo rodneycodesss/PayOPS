@@ -49,6 +49,23 @@ class TrialLifecyclePayload(BaseModel):
     check_warnings: bool = Field(default=True)
 
 
+class TumaProvisionChildPayload(BaseModel):
+    provisioning_job_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class TumaProvisionRetriesPayload(BaseModel):
+    scope: str = Field(default="due", max_length=30)
+
+
+class BillingMeteringPayload(BaseModel):
+    evaluate_prompts: bool = Field(default=True)
+    generate_renewals: bool = Field(default=True)
+
+
+class BillingDunningPayload(BaseModel):
+    as_of_iso: Optional[str] = Field(default=None, max_length=40)
+
+
 @job_registry.register(
     job_type="system.heartbeat",
     payload_model=HeartbeatPayload,
@@ -262,3 +279,107 @@ async def handle_trial_lifecycle_check(
     )
     log_structured(ctx.logger, logging.INFO, "handler_trial_lifecycle_completed", job_id=ctx.job.id, **result)
     return result
+
+
+@job_registry.register(
+    job_type="tuma.provision_child",
+    payload_model=TumaProvisionChildPayload,
+    description="Executes automated Tuma child-business provisioning retry for a tenant.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=True,
+)
+async def handle_tuma_provision_child(
+    ctx: JobExecutionContext, payload: TumaProvisionChildPayload
+) -> Dict[str, Any]:
+    from app.services.tuma_onboarding_service import TumaOnboardingService
+
+    child = await TumaOnboardingService.provision_child_business(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+    )
+    res = {
+        "tenant_id": ctx.job.tenant_id,
+        "child_status": child.status,
+        "tuma_business_id": child.tuma_business_id,
+        "last_error": child.last_error_message,
+    }
+    log_structured(ctx.logger, logging.INFO, "handler_tuma_provision_child", job_id=ctx.job.id, **res)
+    return res
+
+
+@job_registry.register(
+    job_type="tuma.provision_retries",
+    payload_model=TumaProvisionRetriesPayload,
+    description="Sweeps stuck or due RETRYING Tuma child-account provisioning jobs.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_tuma_provision_retries(
+    ctx: JobExecutionContext, payload: TumaProvisionRetriesPayload
+) -> Dict[str, Any]:
+    from app.services.tuma_onboarding_service import TumaOnboardingService
+
+    res = await TumaOnboardingService.process_pending_provisioning_retries(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_tuma_provision_retries", job_id=ctx.job.id, **res)
+    return res
+
+
+@job_registry.register(
+    job_type="billing.metering_check",
+    payload_model=BillingMeteringPayload,
+    description="Evaluates monthly plan volume & SMS caps for upgrade prompts and generates due renewal invoices.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_billing_metering_check(
+    ctx: JobExecutionContext, payload: BillingMeteringPayload
+) -> Dict[str, Any]:
+    from app.services.billing_service import BillingService
+
+    renewals = {"invoices_generated": 0}
+    if payload.generate_renewals:
+        renewals = await BillingService.generate_due_monthly_invoices(
+            db=ctx.db,
+            tenant_id=ctx.job.tenant_id,
+            commit=True,
+        )
+    metering = {"evaluated": 0, "prompts_created": 0, "sms_prompts_created": 0}
+    if payload.evaluate_prompts:
+        metering = await BillingService.evaluate_usage_metering(
+            db=ctx.db,
+            tenant_id=ctx.job.tenant_id,
+            commit=True,
+        )
+    out = {**renewals, **metering}
+    log_structured(ctx.logger, logging.INFO, "handler_billing_metering_check", job_id=ctx.job.id, **out)
+    return out
+
+
+@job_registry.register(
+    job_type="billing.dunning_check",
+    payload_model=BillingDunningPayload,
+    description="Processes overdue/failed subscription billing invoices through dunning stages and restrictions.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_billing_dunning_check(
+    ctx: JobExecutionContext, payload: BillingDunningPayload
+) -> Dict[str, Any]:
+    from app.services.billing_service import BillingService
+
+    as_of = datetime.fromisoformat(payload.as_of_iso) if payload.as_of_iso else None
+    out = await BillingService.process_dunning(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        as_of=as_of,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_billing_dunning_check", job_id=ctx.job.id, **out)
+    return out

@@ -15,6 +15,10 @@ import {
   Key,
   Eye,
   EyeOff,
+  CreditCard,
+  TrendingUp,
+  BellRing,
+  Check,
 } from 'lucide-react';
 import { useAuth } from '../features/auth/AuthContext';
 import { apiRequest } from '../services/api';
@@ -126,6 +130,76 @@ interface AuditEvent {
   created_at: string;
 }
 
+interface PlanCatalogItem {
+  code: string;
+  display_name: string;
+  monthly_price_kes: string;
+  monthly_sms_quota: number;
+  monthly_volume_limit_kes: string | null;
+  is_paid: boolean;
+}
+
+interface UpgradePromptItem {
+  id: string;
+  current_plan_code: string;
+  recommended_plan_code: string;
+  trigger_reason: string;
+  period_ym: string;
+  status: string;
+  message: string;
+  created_at: string;
+}
+
+interface BillingInvoiceItem {
+  id: string;
+  invoice_number: string;
+  plan_code: string;
+  billing_period_ym: string;
+  amount_kes: string;
+  currency: string;
+  status: string;
+  due_at: string;
+  paid_at?: string | null;
+  payment_reference?: string | null;
+  checkout_request_id?: string | null;
+  dunning_stage: number;
+  dunning_attempts: number;
+  last_dunning_error?: string | null;
+}
+
+interface BillingOverviewData {
+  subscription: {
+    plan_code: string;
+    plan_name: string;
+    status: string;
+    is_paid: boolean;
+    monthly_price_kes: string;
+    monthly_volume_used_kes: string;
+    monthly_volume_limit_kes: string | null;
+    trial_days_remaining: number;
+    trial_processed_kes: string;
+    trial_cap_kes: string;
+    restriction_reason?: string | null;
+    current_period_end?: string | null;
+    sms_period_ym: string;
+    sms_used_this_month: number;
+    sms_monthly_quota: number;
+  };
+  metering: {
+    period_ym: string;
+    tracked_volume_used_kes: string;
+    monthly_volume_limit_kes: string | null;
+    utilization_pct: number;
+    near_limit: boolean;
+    limit_exceeded: boolean;
+    recommended_upgrade_plan?: string | null;
+    recommended_upgrade_name?: string | null;
+  };
+  plans: PlanCatalogItem[];
+  upgrade_prompts: UpgradePromptItem[];
+  invoices: BillingInvoiceItem[];
+}
+
 export const SettingsPage: React.FC = () => {
   const { user, tenant, refreshUser, enable2FA, disable2FA } = useAuth();
   const [registeredName, setRegisteredName] = useState(tenant?.name || 'Rodstar Tech Devs Ltd');
@@ -175,11 +249,22 @@ export const SettingsPage: React.FC = () => {
     user?.roles?.includes('owner') ||
     user?.email?.includes('admin');
 
-  const [activeTab, setActiveTab] = useState<'settings' | 'admin_ops'>('settings');
+  const [activeTab, setActiveTab] = useState<'settings' | 'billing' | 'admin_ops'>('settings');
   const [adminJobs, setAdminJobs] = useState<ProvisioningJob[]>([]);
   const [adminOrphans, setAdminOrphans] = useState<OrphanItem[]>([]);
   const [adminAuditEvents, setAdminAuditEvents] = useState<AuditEvent[]>([]);
   const [isLoadingAdmin, setIsLoadingAdmin] = useState(false);
+
+  // Plan, Billing & Metering State
+  const [billingOverview, setBillingOverview] = useState<BillingOverviewData | null>(null);
+  const [isLoadingBilling, setIsLoadingBilling] = useState(false);
+  const [isEvaluatingMetering, setIsEvaluatingMetering] = useState(false);
+  const [isRetryingProvisioning, setIsRetryingProvisioning] = useState(false);
+  const [checkoutPlan, setCheckoutPlan] = useState<PlanCatalogItem | null>(null);
+  const [billingPhone, setBillingPhone] = useState('');
+  const [activeCheckoutInvoice, setActiveCheckoutInvoice] = useState<BillingInvoiceItem | null>(null);
+  const [paymentReceiptRef, setPaymentReceiptRef] = useState('');
+  const [isSubmittingBilling, setIsSubmittingBilling] = useState(false);
 
   useEffect(() => {
     if (tenant) {
@@ -260,8 +345,121 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'admin_ops') {
       loadAdminData();
+    } else if (activeTab === 'billing') {
+      loadBillingOverview();
     }
   }, [activeTab]);
+
+  const loadBillingOverview = async () => {
+    try {
+      setIsLoadingBilling(true);
+      const data = await apiRequest<BillingOverviewData>('/billing/overview');
+      setBillingOverview(data);
+    } catch {
+      // Graceful fallback
+    } finally {
+      setIsLoadingBilling(false);
+    }
+  };
+
+  const handleEvaluateMetering = async () => {
+    try {
+      setIsEvaluatingMetering(true);
+      await apiRequest('/billing/metering/evaluate', { method: 'POST' });
+      await loadBillingOverview();
+      showToast('Monthly usage metering refreshed.');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to evaluate usage.');
+    } finally {
+      setIsEvaluatingMetering(false);
+    }
+  };
+
+  const handleDismissPrompt = async (promptId: string) => {
+    try {
+      await apiRequest(`/billing/prompts/${promptId}/dismiss`, { method: 'POST' });
+      await loadBillingOverview();
+    } catch (err: any) {
+      showToast(err.message || 'Unable to dismiss prompt.');
+    }
+  };
+
+  const handleInitiatePlanSubscribe = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!checkoutPlan) return;
+    try {
+      setIsSubmittingBilling(true);
+      const res = await apiRequest<{
+        already_active?: boolean;
+        invoice_id: string;
+        invoice_number: string;
+        amount_kes: string;
+        plan_code: string;
+        message?: string;
+      }>('/billing/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({
+          plan_code: checkoutPlan.code,
+          billing_phone: billingPhone.trim() || undefined,
+          payment_channel: billingPhone.trim() ? 'MPESA_STK' : 'MANUAL_REF',
+        }),
+      });
+      setCheckoutPlan(null);
+      setBillingPhone('');
+      await loadBillingOverview();
+      if (res.already_active) {
+        showToast('Your workspace is already active on this plan.');
+      } else {
+        showToast(res.message || `Subscription invoice ${res.invoice_number} ready for payment.`);
+      }
+    } catch (err: any) {
+      showToast(err.message || 'Could not initiate subscription.');
+    } finally {
+      setIsSubmittingBilling(false);
+    }
+  };
+
+  const handleConfirmInvoicePayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCheckoutInvoice) return;
+    try {
+      setIsSubmittingBilling(true);
+      await apiRequest(`/billing/invoices/${activeCheckoutInvoice.id}/confirm-payment`, {
+        method: 'POST',
+        body: JSON.stringify({
+          succeeded: true,
+          payment_reference: paymentReceiptRef.trim() || undefined,
+        }),
+      });
+      setActiveCheckoutInvoice(null);
+      setPaymentReceiptRef('');
+      await loadBillingOverview();
+      showToast('Subscription payment confirmed and plan activated!');
+    } catch (err: any) {
+      showToast(err.message || 'Payment confirmation failed.');
+    } finally {
+      setIsSubmittingBilling(false);
+    }
+  };
+
+  const handleRetryTenantProvisioning = async () => {
+    try {
+      setIsRetryingProvisioning(true);
+      const res = await apiRequest<{ status: OnboardingStatus }>('/tuma/onboarding/retry', {
+        method: 'POST',
+      });
+      if (res?.status) {
+        setOnboarding(res.status);
+      } else {
+        await loadOnboardingStatus();
+      }
+      showToast('Tuma gateway provisioning status updated.');
+    } catch (err: any) {
+      showToast(err.message || 'Provisioning retry scheduled.');
+    } finally {
+      setIsRetryingProvisioning(false);
+    }
+  };
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -439,22 +637,33 @@ export const SettingsPage: React.FC = () => {
             Settings & Integrations
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            Manage your registered business profile, payment gateway connections, and settlement destination.
+            Manage your business profile, subscription billing &amp; metering, and settlement gateways.
           </p>
         </div>
 
-        {isSuperAdmin && (
-          <div className="flex items-center bg-slate-100 p-1 rounded-2xl self-start">
-            <button
-              onClick={() => setActiveTab('settings')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
-                activeTab === 'settings'
-                  ? 'bg-white text-slate-950 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-950'
-              }`}
-            >
-              Business Settings
-            </button>
+        <div className="flex items-center bg-slate-100 p-1 rounded-2xl self-start flex-wrap gap-1">
+          <button
+            onClick={() => setActiveTab('settings')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+              activeTab === 'settings'
+                ? 'bg-white text-slate-950 shadow-sm'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            Business Settings
+          </button>
+          <button
+            onClick={() => setActiveTab('billing')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 ${
+              activeTab === 'billing'
+                ? 'bg-white text-slate-950 shadow-sm'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <CreditCard className="w-3.5 h-3.5" />
+            <span>Plan &amp; Billing</span>
+          </button>
+          {isSuperAdmin && (
             <button
               onClick={() => setActiveTab('admin_ops')}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 ${
@@ -466,8 +675,8 @@ export const SettingsPage: React.FC = () => {
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Platform Gateway Ops</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {activeTab === 'settings' ? (
@@ -664,14 +873,27 @@ export const SettingsPage: React.FC = () => {
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setIsWizardOpen(true)}
-                      className="w-full py-2.5 bg-[#080D18] hover:bg-slate-900 text-white font-bold rounded-xl text-xs transition shadow-sm flex items-center justify-center space-x-1.5"
-                    >
-                      <Building2 className="w-3.5 h-3.5" />
-                      <span>Connect settlement bank account</span>
-                    </button>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsWizardOpen(true)}
+                        className="flex-1 py-2.5 bg-[#080D18] hover:bg-slate-900 text-white font-bold rounded-xl text-xs transition shadow-sm flex items-center justify-center space-x-1.5"
+                      >
+                        <Building2 className="w-3.5 h-3.5" />
+                        <span>Connect settlement bank account</span>
+                      </button>
+                      {(onboarding?.status === 'provisioning' || onboarding?.status === 'needs_action') && (
+                        <button
+                          type="button"
+                          onClick={handleRetryTenantProvisioning}
+                          disabled={isRetryingProvisioning}
+                          className="px-4 py-2.5 bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-bold rounded-xl text-xs transition flex items-center justify-center space-x-1.5"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${isRetryingProvisioning ? 'animate-spin' : ''}`} />
+                          <span>Retry Setup</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -800,6 +1022,344 @@ export const SettingsPage: React.FC = () => {
             <div className="flex items-center space-x-2 text-xs text-slate-400 pt-2 leading-relaxed">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>Provider credentials and account numbers are AES-256 envelope-encrypted at rest.</span>
+            </div>
+          </div>
+        </div>
+      ) : activeTab === 'billing' ? (
+        /* Plan, Usage Metering & Dunning View */
+        <div className="space-y-6">
+          <div className="bg-slate-900 text-white rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center space-x-2.5">
+                <span className="text-xs uppercase tracking-wider text-slate-400 font-semibold">
+                  Current Plan
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                    billingOverview?.subscription.status === 'ACTIVE'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : billingOverview?.subscription.status === 'PAST_DUE' ||
+                        billingOverview?.subscription.status === 'RESTRICTED'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-sky-500/20 text-sky-300'
+                  }`}
+                >
+                  {billingOverview?.subscription.status || 'LOADING'}
+                </span>
+              </div>
+              <h2 className="text-2xl font-extrabold">
+                {billingOverview?.subscription.plan_name || 'Loading plan...'}
+                {billingOverview?.subscription.is_paid && (
+                  <span className="text-base font-normal text-slate-400 ml-2">
+                    (KSh {Number(billingOverview.subscription.monthly_price_kes).toLocaleString()} / mo)
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {billingOverview?.subscription.is_paid
+                  ? billingOverview.subscription.current_period_end
+                    ? `Current billing cycle renews on ${new Date(
+                        billingOverview.subscription.current_period_end
+                      ).toLocaleDateString()}`
+                    : 'Paid monthly subscription active.'
+                  : `Free Trial: ${billingOverview?.subscription.trial_days_remaining ?? 14} day(s) remaining • KSh 80,000 lifetime trial cap`}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleEvaluateMetering}
+              disabled={isEvaluatingMetering || isLoadingBilling}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center space-x-1.5 self-start"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isEvaluatingMetering ? 'animate-spin' : ''}`} />
+              <span>Refresh Metering</span>
+            </button>
+          </div>
+
+          {/* Restriction / Past-Due Dunning Alert */}
+          {(billingOverview?.subscription.status === 'RESTRICTED' ||
+            billingOverview?.subscription.status === 'PAST_DUE') && (
+            <div className="bg-rose-50 border border-rose-200 rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div className="flex items-start space-x-3">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="text-xs space-y-1">
+                  <p className="font-bold text-rose-900">
+                    {billingOverview.subscription.status === 'RESTRICTED'
+                      ? 'Collections Restricted Pending Payment / Plan Upgrade'
+                      : 'Subscription Invoice Past Due'}
+                  </p>
+                  <p className="text-rose-700">
+                    Reason: {billingOverview.subscription.restriction_reason || 'SUBSCRIPTION_PAYMENT_FAILED'}. Settle
+                    your invoice below or select a higher tier to restore live collections immediately.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Open Upgrade Prompts */}
+          {billingOverview?.upgrade_prompts
+            .filter((p) => p.status === 'OPEN')
+            .map((prompt) => {
+              const targetPlan = billingOverview.plans.find((pl) => pl.code === prompt.recommended_plan_code);
+              return (
+                <div
+                  key={prompt.id}
+                  className="bg-amber-50 border border-amber-200 rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4"
+                >
+                  <div className="flex items-start space-x-3 text-xs">
+                    <BellRing className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-amber-950">
+                        Recommended Upgrade: {targetPlan?.display_name || prompt.recommended_plan_code}
+                      </p>
+                      <p className="text-amber-800 mt-0.5">{prompt.message}</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center space-x-2 shrink-0">
+                    {targetPlan && (
+                      <button
+                        type="button"
+                        onClick={() => setCheckoutPlan(targetPlan)}
+                        className="px-4 py-2 rounded-xl bg-[#080D18] text-white text-xs font-bold hover:bg-slate-900"
+                      >
+                        Upgrade to {targetPlan.display_name}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDismissPrompt(prompt.id)}
+                      className="px-3 py-2 rounded-xl border border-amber-300 text-amber-900 text-xs font-semibold hover:bg-amber-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+          {/* Usage Metering Gauges */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2">
+                  <TrendingUp className="w-4 h-4 text-[#16A6D9]" />
+                  <h3 className="text-sm font-bold text-slate-950">Processed Collection Volume</h3>
+                </div>
+                <span className="text-[11px] font-mono text-slate-500">
+                  {billingOverview?.metering.period_ym}
+                </span>
+              </div>
+              <div className="text-2xl font-extrabold text-slate-950">
+                KSh {Number(billingOverview?.metering.tracked_volume_used_kes || 0).toLocaleString()}
+                <span className="text-xs font-normal text-slate-500 ml-2">
+                  /{' '}
+                  {billingOverview?.metering.monthly_volume_limit_kes
+                    ? `KSh ${Number(billingOverview.metering.monthly_volume_limit_kes).toLocaleString()}`
+                    : 'Unlimited'}
+                </span>
+              </div>
+              <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    billingOverview?.metering.limit_exceeded
+                      ? 'bg-rose-500'
+                      : billingOverview?.metering.near_limit
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, billingOverview?.metering.utilization_pct || 0)}%`,
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {billingOverview?.metering.monthly_volume_limit_kes
+                  ? `${billingOverview.metering.utilization_pct.toFixed(1)}% of plan volume limit utilized.`
+                  : 'Scale plan includes unlimited monthly collection volume.'}
+              </p>
+            </div>
+
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2">
+                  <Smartphone className="w-4 h-4 text-emerald-600" />
+                  <h3 className="text-sm font-bold text-slate-950">Monthly SMS Receipts &amp; Alerts</h3>
+                </div>
+                <span className="text-[11px] font-mono text-slate-500">
+                  {billingOverview?.subscription.sms_period_ym}
+                </span>
+              </div>
+              <div className="text-2xl font-extrabold text-slate-950">
+                {(billingOverview?.subscription.sms_used_this_month || 0).toLocaleString()}
+                <span className="text-xs font-normal text-slate-500 ml-2">
+                  / {(billingOverview?.subscription.sms_monthly_quota || 0).toLocaleString()} SMS
+                </span>
+              </div>
+              <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#16A6D9] rounded-full transition-all"
+                  style={{
+                    width: `${
+                      billingOverview?.subscription.sms_monthly_quota
+                        ? Math.min(
+                            100,
+                            (billingOverview.subscription.sms_used_this_month /
+                              billingOverview.subscription.sms_monthly_quota) *
+                              100
+                          )
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {billingOverview?.subscription.is_paid
+                  ? 'Transactional payment confirmations & reminders include SMS within monthly quota.'
+                  : 'Free Trial sends unlimited transactional emails (upgrade to unlock monthly SMS credits).'}
+              </p>
+            </div>
+          </div>
+
+          {/* Plan Selection Grid */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm space-y-5">
+            <div>
+              <h3 className="text-lg font-bold text-slate-950">Available Subscription Plans</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Starter covers up to KSh 100,000 monthly collections volume. Upgrade anytime as your business grows.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              {billingOverview?.plans
+                .filter((p) => p.is_paid)
+                .map((plan) => {
+                  const isCurrent =
+                    billingOverview.subscription.plan_code === plan.code &&
+                    billingOverview.subscription.status === 'ACTIVE';
+                  return (
+                    <div
+                      key={plan.code}
+                      className={`p-5 rounded-2xl border flex flex-col justify-between space-y-4 ${
+                        isCurrent
+                          ? 'border-[#16A6D9] bg-sky-50/40'
+                          : 'border-slate-200 bg-slate-50/60'
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-slate-950 text-sm">{plan.display_name}</span>
+                          {isCurrent && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-2xl font-extrabold text-slate-950">
+                          KSh {Number(plan.monthly_price_kes).toLocaleString()}
+                          <span className="text-xs font-normal text-slate-500"> /mo</span>
+                        </div>
+                        <ul className="text-[11px] text-slate-600 space-y-1.5 pt-2">
+                          <li className="flex items-center space-x-1.5">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>
+                              {plan.monthly_volume_limit_kes
+                                ? `Up to KSh ${Number(plan.monthly_volume_limit_kes).toLocaleString()} / mo`
+                                : 'Unlimited monthly volume'}
+                            </span>
+                          </li>
+                          <li className="flex items-center space-x-1.5">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>{plan.monthly_sms_quota.toLocaleString()} SMS alerts / mo</span>
+                          </li>
+                        </ul>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isCurrent}
+                        onClick={() => setCheckoutPlan(plan)}
+                        className={`w-full py-2.5 rounded-xl text-xs font-bold transition ${
+                          isCurrent
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                            : 'bg-[#080D18] hover:bg-slate-900 text-white shadow-sm'
+                        }`}
+                      >
+                        {isCurrent ? 'Current Plan' : `Select ${plan.display_name}`}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* Billing Invoices & Dunning Table */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm space-y-4">
+            <h3 className="text-lg font-bold text-slate-950">Subscription Invoices &amp; Dunning History</h3>
+            <div className="overflow-x-auto text-xs">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-slate-100 text-slate-400">
+                    <th className="pb-3 font-normal">Invoice #</th>
+                    <th className="pb-3 font-normal">Plan</th>
+                    <th className="pb-3 font-normal">Period</th>
+                    <th className="pb-3 font-normal">Amount</th>
+                    <th className="pb-3 font-normal">Status</th>
+                    <th className="pb-3 font-normal">Dunning Stage</th>
+                    <th className="pb-3 font-normal text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {!billingOverview || billingOverview.invoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-400">
+                        No subscription billing invoices yet. Select a plan above to subscribe.
+                      </td>
+                    </tr>
+                  ) : (
+                    billingOverview.invoices.map((inv) => (
+                      <tr key={inv.id} className="hover:bg-slate-50">
+                        <td className="py-3 font-mono font-semibold text-slate-900">{inv.invoice_number}</td>
+                        <td className="py-3 font-bold">{inv.plan_code}</td>
+                        <td className="py-3 font-mono">{inv.billing_period_ym}</td>
+                        <td className="py-3 font-semibold">
+                          KSh {Number(inv.amount_kes).toLocaleString()}
+                        </td>
+                        <td className="py-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              inv.status === 'PAID'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : inv.status === 'FAILED' || inv.status === 'PAST_DUE'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                        </td>
+                        <td className="py-3 text-slate-500">
+                          {inv.dunning_stage > 0 ? `Stage ${inv.dunning_stage}` : 'None'}
+                        </td>
+                        <td className="py-3 text-right">
+                          {inv.status !== 'PAID' ? (
+                            <button
+                              type="button"
+                              onClick={() => setActiveCheckoutInvoice(inv)}
+                              className="px-3 py-1 bg-[#080D18] hover:bg-slate-900 text-white rounded-lg text-xs font-bold"
+                            >
+                              Settle / Confirm Ref
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[11px] text-emerald-700">
+                              {inv.payment_reference || 'PAID'}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -1313,6 +1873,118 @@ export const SettingsPage: React.FC = () => {
                       <ArrowRight className="w-3.5 h-3.5" />
                     </>
                   )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* MODAL 4: Subscribe / Upgrade Plan Checkout */}
+      {checkoutPlan && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 text-slate-900 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-950">
+                  Activate {checkoutPlan.display_name} Plan
+                </h3>
+                <p className="text-xs text-slate-500">
+                  KSh {Number(checkoutPlan.monthly_price_kes).toLocaleString()} / month •{' '}
+                  {checkoutPlan.monthly_sms_quota.toLocaleString()} SMS/mo
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCheckoutPlan(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleInitiatePlanSubscribe} className="space-y-4 text-xs">
+              <div>
+                <label className="block text-slate-700 font-semibold mb-1">
+                  M-Pesa Billing Phone (optional for STK Push)
+                </label>
+                <input
+                  type="text"
+                  value={billingPhone}
+                  onChange={(e) => setBillingPhone(e.target.value)}
+                  placeholder="254712345678"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono text-sm"
+                />
+              </div>
+              <div className="flex items-center justify-end space-x-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCheckoutPlan(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingBilling}
+                  className="px-5 py-2 rounded-xl bg-[#080D18] hover:bg-slate-900 text-white font-bold"
+                >
+                  {isSubmittingBilling ? 'Creating Invoice...' : 'Generate Invoice & Checkout'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 5: Confirm Subscription Invoice Payment */}
+      {activeCheckoutInvoice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 text-slate-900 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-950">
+                  Settle Invoice {activeCheckoutInvoice.invoice_number}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Plan: {activeCheckoutInvoice.plan_code} • KSh{' '}
+                  {Number(activeCheckoutInvoice.amount_kes).toLocaleString()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveCheckoutInvoice(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmInvoicePayment} className="space-y-4 text-xs">
+              <div>
+                <label className="block text-slate-700 font-semibold mb-1">
+                  M-Pesa / Bank Transaction Reference
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={paymentReceiptRef}
+                  onChange={(e) => setPaymentReceiptRef(e.target.value.toUpperCase())}
+                  placeholder="e.g. UBI7XYZ123"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono text-sm uppercase"
+                />
+              </div>
+              <div className="flex items-center justify-end space-x-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveCheckoutInvoice(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingBilling}
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                >
+                  {isSubmittingBilling ? 'Activating...' : 'Confirm Payment & Activate'}
                 </button>
               </div>
             </form>
