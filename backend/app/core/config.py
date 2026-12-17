@@ -195,5 +195,49 @@ class Settings(BaseSettings):
         description="Optional JSON map of plan overrides e.g. {'BUSINESS': {'monthly_price_kes': 3499, 'monthly_volume_limit_kes': 500000}}",
     )
 
+    # KRA eTIMS Compliance Integration (MANUAL | OSCU | VSCU)
+    ETIMS_ADAPTER_MODE: str = Field(
+        default="MANUAL",
+        description="Active eTIMS tax compliance adapter mode: MANUAL, OSCU, or VSCU",
+    )
+    ETIMS_OSCU_BASE_URL: Optional[str] = Field(
+        default=None,
+        description="KRA eTIMS OSCU gateway base URL (only set when certified OSCU endpoints are enabled)",
+    )
+    ETIMS_VSCU_BASE_URL: Optional[str] = Field(
+        default=None,
+        description="Local/Appliance VSCU service base URL",
+    )
+    ETIMS_CMC_KEY: Optional[str] = Field(
+        default=None,
+        description="KRA Communication Key (CMC) for OSCU device authentication",
+    )
+    ETIMS_DEVICE_SERIAL: Optional[str] = Field(
+        default=None,
+        description="Registered eTIMS VSCU/OSCU device serial number",
+    )
+    ETIMS_BH_ID: str = Field(
+        default="00",
+        description="KRA branch office ID (bhfId)",
+    )
+    ETIMS_TIN: Optional[str] = Field(
+        default=None,
+        description="Fallback organization KRA PIN/TIN if omitted on tenant record",
+    )
+    ETIMS_TIMEOUT_SECONDS: int = Field(
+        default=15,
+        description="HTTP timeout for eTIMS OSCU/VSCU requests",
+    )
+
+    # Outbound Tenant Webhooks
+    OUTBOUND_WEBHOOK_TIMEOUT_SECONDS: int = Field(
+        default=10,
+        description="HTTP timeout in seconds when delivering tenant outbound webhook payloads",
+    )
+    OUTBOUND_WEBHOOK_MAX_ATTEMPTS: int = Field(
+        default=5,
+        description="Maximum delivery attempts before moving an outbound webhook to DEAD",
+    )
+
 
 settings = Settings()

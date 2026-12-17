@@ -85,8 +85,11 @@ DEFAULT_PERMISSIONS = [
     {"code": "etims:review", "name": "Review eTIMS Submissions", "module": "tax"},
     {"code": "etims:record_manual", "name": "Record Manual eTIMS Submission", "module": "tax"},
     
-    # Reports & Automations
+    # Reports, Webhooks & Automations
     {"code": "report:view", "name": "View Financial Reports", "module": "reports"},
+    {"code": "report:manage", "name": "Manage Scheduled Financial Reports", "module": "reports"},
+    {"code": "webhook:view", "name": "View Outbound Webhook Endpoints", "module": "webhooks"},
+    {"code": "webhook:manage", "name": "Manage Outbound Webhooks", "module": "webhooks"},
     {"code": "automation:manage", "name": "Manage Native Automations", "module": "automations"},
     {"code": "automation:view", "name": "View Automations & Job Queue", "module": "automations"},
     {"code": "automation:run", "name": "Trigger & Retry Automation Jobs", "module": "automations"},
@@ -100,13 +103,14 @@ DEFAULT_ROLES = {
         "payment:initiate", "payment:record", "payment:view", "bank:import", "bank:view",
         "reconciliation:run", "reconciliation:resolve", "reconciliation:view",
         "ledger:post", "ledger:view", "tax:manage", "etims:review", "etims:record_manual",
-        "report:view", "automation:manage", "automation:view", "automation:run"
+        "report:view", "report:manage", "webhook:view", "webhook:manage",
+        "automation:manage", "automation:view", "automation:run"
     ],
     "accountant": [
         "invoice:view", "payment:view", "bank:import", "bank:view",
         "reconciliation:run", "reconciliation:resolve", "reconciliation:view",
-        "ledger:post", "ledger:view", "period:close", "report:view", "audit:view",
-        "etims:review", "etims:record_manual"
+        "ledger:post", "ledger:view", "period:close", "report:view", "report:manage", "audit:view",
+        "etims:review", "etims:record_manual", "webhook:view"
     ],
     "cashier": [
         "invoice:create", "invoice:issue", "invoice:view",

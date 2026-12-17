@@ -44,7 +44,11 @@ def test_alembic_migrations_empty_database_and_downgrade(tmp_path):
         "automation_jobs", "scheduled_tasks", "jobs", "job_runs", "automation_rules",
         "api_keys", "tuma_child_accounts", "tenant_settlement_details",
         "tuma_provisioning_jobs", "tuma_payment_requests", "tuma_webhook_events",
-        "collections", "integration_events", "auth_otps"
+        "collections", "integration_events", "auth_otps",
+        "tenant_subscriptions", "sms_usage_monthly",
+        "billing_invoices", "subscription_payment_attempts", "upgrade_prompts",
+        "report_schedules", "generated_reports",
+        "tenant_webhook_endpoints", "outbound_webhook_deliveries",
     ]
     for table in required_tables:
         assert table in tables, f"Expected table '{table}' missing after migration upgrade"

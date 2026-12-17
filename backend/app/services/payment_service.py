@@ -431,6 +431,23 @@ class PaymentService:
                 source="STK_CALLBACK",
                 commit=False,
             )
+            from app.services.outbound_webhook_service import OutboundWebhookService
+
+            await OutboundWebhookService.emit_event(
+                db=db,
+                tenant_id=payment.tenant_id,
+                event_type="payment.succeeded",
+                event_id=f"payment.succeeded:{payment.id}",
+                data={
+                    "payment_id": payment.id,
+                    "provider": payment.provider,
+                    "provider_reference": payment.provider_reference,
+                    "amount": str(payment.amount),
+                    "currency": payment.currency,
+                    "account_reference": payment.account_reference,
+                },
+                commit=False,
+            )
 
         await db.commit()
         await db.refresh(payment)
@@ -511,6 +528,23 @@ class PaymentService:
             tenant_id=tenant_id,
             payment_id=payment.id,
             source="DARAJA_C2B",
+            commit=False,
+        )
+        from app.services.outbound_webhook_service import OutboundWebhookService
+
+        await OutboundWebhookService.emit_event(
+            db=db,
+            tenant_id=tenant_id,
+            event_type="payment.succeeded",
+            event_id=f"payment.succeeded:{payment.id}",
+            data={
+                "payment_id": payment.id,
+                "provider": payment.provider,
+                "provider_reference": payment.provider_reference,
+                "amount": str(payment.amount),
+                "currency": payment.currency,
+                "account_reference": payment.account_reference,
+            },
             commit=False,
         )
         await db.commit()

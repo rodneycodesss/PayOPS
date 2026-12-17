@@ -2,7 +2,7 @@ import asyncio
 from email.message import EmailMessage
 import logging
 import smtplib
-from typing import Optional
+from typing import List, Optional, Tuple
 from fastapi import Request
 
 from app.core.config import settings
@@ -33,8 +33,14 @@ def get_client_base_url(request: Optional[Request] = None) -> str:
 
 class EmailService:
     @staticmethod
-    def _send_sync(to_email: str, subject: str, html_body: str, text_body: str) -> bool:
-        """Sends an email synchronously using Python's standard smtplib with Brevo / TLS support."""
+    def _send_sync(
+        to_email: str,
+        subject: str,
+        html_body: str,
+        text_body: str,
+        attachments: Optional[List[Tuple[str, bytes, str]]] = None,
+    ) -> bool:
+        """Sends an email synchronously using Python's standard smtplib with Brevo / TLS and optional attachments."""
         try:
             msg = EmailMessage()
             msg["Subject"] = subject
@@ -42,6 +48,9 @@ class EmailService:
             msg["To"] = to_email
             msg.set_content(text_body)
             msg.add_alternative(html_body, subtype="html")
+            for filename, content, mime_type in attachments or []:
+                maintype, subtype = (mime_type.split("/", 1) + ["octet-stream"])[:2]
+                msg.add_attachment(content, maintype=maintype, subtype=subtype, filename=filename)
 
             smtp_host = str(settings.SMTP_HOST).strip()
             smtp_port = int(settings.SMTP_PORT)
@@ -66,12 +75,19 @@ class EmailService:
             return False
 
     @classmethod
-    async def send_email(cls, to_email: str, subject: str, html_body: str, text_body: str) -> bool:
+    async def send_email(
+        cls,
+        to_email: str,
+        subject: str,
+        html_body: str,
+        text_body: str,
+        attachments: Optional[List[Tuple[str, bytes, str]]] = None,
+    ) -> bool:
         """Asynchronously dispatches an email via a threadpool without blocking the asyncio loop."""
         if settings.APP_ENV == "test":
             logger.info(f"[EMAIL TEST MODE] Skipping external SMTP send for '{subject}' to {to_email}")
             return True
-        return await asyncio.to_thread(cls._send_sync, to_email, subject, html_body, text_body)
+        return await asyncio.to_thread(cls._send_sync, to_email, subject, html_body, text_body, attachments)
 
     @classmethod
     async def send_transactional_email(
@@ -84,6 +100,7 @@ class EmailService:
         body_html: str,
         text_body: str,
         footer_html: Optional[str] = None,
+        attachments: Optional[List[Tuple[str, bytes, str]]] = None,
     ) -> bool:
         """Renders and delivers a branded Rodstar PayOps transactional email via SMTP."""
         rendered_html = cls._render_branded_email(
@@ -94,7 +111,7 @@ class EmailService:
             body_html=body_html,
             footer_html=footer_html or "<p style='margin: 0;'>Automated notification from Rodstar PayOps.</p>",
         )
-        return await cls.send_email(to_email, subject, rendered_html, text_body)
+        return await cls.send_email(to_email, subject, rendered_html, text_body, attachments=attachments)
 
     @staticmethod
     def _render_branded_email(

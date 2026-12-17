@@ -211,19 +211,30 @@ async def trigger_daily_bank_reconciliation(
     )
 
 
-# WF08: eTIMS Submission Queue (Manual Mode in Release 1)
+# WF08: eTIMS Submission Queue (Manual Mode or configured OSCU/VSCU)
 @router.post("/tax/etims-queue", response_model=AutomationTriggerResponse)
 async def trigger_etims_queue(
     context: TenantContext = Depends(require_permission("etims:review")),
     db: AsyncSession = Depends(get_db)
 ):
-    """WF08: Checks pending tax invoices in manual review mode."""
+    """WF08: Enqueues issued invoices into the eTIMS compliance queue and processes pending items."""
+    from app.services.etims_queue_service import EtimsQueueService
+
+    enq = await EtimsQueueService.enqueue_eligible_invoices(db=db, tenant_id=context.tenant_id, commit=True)
+    proc = await EtimsQueueService.process_queue(db=db, tenant_id=context.tenant_id, commit=True)
     return AutomationTriggerResponse(
         workflow_id="WF08",
         status="processed",
         tenant_id=context.tenant_id,
         timestamp=datetime.now(timezone.utc),
-        summary={"mode": "manual_review", "pending_invoices": 3, "notice": "Manual review mode active in Release 1"}
+        summary={
+            "mode": proc.get("mode", "MANUAL"),
+            "enqueued": enq.get("enqueued", 0),
+            "pending_invoices": proc.get("manual_pending", 0),
+            "accepted": proc.get("accepted", 0),
+            "retrying": proc.get("retrying", 0),
+            "failed": proc.get("failed", 0),
+        },
     )
 
 
@@ -356,18 +367,10 @@ async def get_daily_financial_summary(
     context: TenantContext = Depends(require_permission("report:view")),
     db: AsyncSession = Depends(get_db)
 ):
-    """WF12: Provides daily collections summary for automated distribution to business owners."""
-    return {
-        "workflow_id": "WF12",
-        "tenant_id": context.tenant_id,
-        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        "collections_today": "KES 342,850.00",
-        "mpesa_total": "KES 247,850.00",
-        "bank_total": "KES 95,000.00",
-        "reconciled_percentage": "98.4%",
-        "unmatched_exceptions": 0,
-        "etims_status": "Manual Mode (48 recorded, 3 pending)"
-    }
+    """WF12: Computes live daily collections, reconciliation, and eTIMS summary for this tenant."""
+    from app.services.reporting_service import ReportingService
+
+    return await ReportingService.get_daily_summary(db=db, tenant_id=context.tenant_id)
 
 
 # Alert Receiver: Called by n8n when any workflow exhausts retries

@@ -164,6 +164,25 @@ class InvoiceService:
             commit=False,
         )
 
+        from app.services.outbound_webhook_service import OutboundWebhookService
+
+        await OutboundWebhookService.emit_event(
+            db=db,
+            tenant_id=tenant_id,
+            event_type="invoice.issued",
+            event_id=f"invoice.issued:{invoice.id}",
+            data={
+                "invoice_id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "customer_id": invoice.customer_id,
+                "total_amount": str(invoice.total_amount),
+                "currency": invoice.currency,
+                "due_date": invoice.due_date.isoformat(),
+                "status": invoice.status,
+            },
+            commit=False,
+        )
+
         await db.commit()
         stmt = select(Invoice).where(Invoice.id == invoice.id).options(selectinload(Invoice.items), selectinload(Invoice.customer))
         return (await db.execute(stmt)).scalar_one()
@@ -231,6 +250,7 @@ class InvoiceService:
             tenant_id=tenant_id,
             invoice_id=invoice.id,
             provider=provider.__class__.__name__,
+            adapter_mode="MANUAL" if result.status == "MANUALLY_RECORDED" else "PROVIDER",
             status=result.status,
             control_number=result.control_number,
             qr_code_url=result.qr_code_url,
@@ -239,6 +259,7 @@ class InvoiceService:
             submitted_at=now_utc,
         )
         db.add(submission)
+        await db.flush()
 
         # Audit log
         await AuditService.log_event(
@@ -253,6 +274,24 @@ class InvoiceService:
                 "status": result.status,
                 "control_number": result.control_number,
             },
+        )
+
+        from app.services.outbound_webhook_service import OutboundWebhookService
+
+        await OutboundWebhookService.emit_event(
+            db=db,
+            tenant_id=tenant_id,
+            event_type="etims.updated",
+            event_id=f"etims.updated:{submission.id}",
+            data={
+                "submission_id": submission.id,
+                "invoice_id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "etims_status": invoice.etims_status,
+                "control_number": invoice.etims_control_number,
+                "manual_recording_ref": invoice.manual_recording_ref,
+            },
+            commit=False,
         )
 
         await db.commit()

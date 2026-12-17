@@ -478,6 +478,38 @@ class TumaCollectionService:
                 source=source_channel,
                 commit=False,
             )
+            from app.services.outbound_webhook_service import OutboundWebhookService
+
+            await OutboundWebhookService.emit_event(
+                db=db,
+                tenant_id=tenant_id,
+                event_type="collection.cleared",
+                event_id=f"collection.cleared:{coll_ref}",
+                data={
+                    "collection_ref": coll_ref,
+                    "payment_id": synced_payment.id,
+                    "amount": str(payment_req.amount),
+                    "currency": "KES",
+                    "reference": payment_req.reference,
+                    "invoice_id": payment_req.invoice_id,
+                },
+                commit=False,
+            )
+            await OutboundWebhookService.emit_event(
+                db=db,
+                tenant_id=tenant_id,
+                event_type="payment.succeeded",
+                event_id=f"payment.succeeded:{synced_payment.id}",
+                data={
+                    "payment_id": synced_payment.id,
+                    "provider": synced_payment.provider,
+                    "provider_reference": coll_ref,
+                    "amount": str(payment_req.amount),
+                    "currency": "KES",
+                    "account_reference": payment_req.reference,
+                },
+                commit=False,
+            )
 
         elif result_code == 1032 or raw_status in ("cancelled", "canceled"):
             payment_req.status = "CANCELLED"

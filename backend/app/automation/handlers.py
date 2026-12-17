@@ -66,6 +66,23 @@ class BillingDunningPayload(BaseModel):
     as_of_iso: Optional[str] = Field(default=None, max_length=40)
 
 
+class EtimsQueuePayload(BaseModel):
+    enqueue_eligible: bool = Field(default=True)
+    process_pending: bool = Field(default=True)
+
+
+class ScheduledReportsPayload(BaseModel):
+    as_of_iso: Optional[str] = Field(default=None, max_length=40)
+
+
+class OutboundWebhookDeliverPayload(BaseModel):
+    delivery_id: str = Field(..., min_length=1, max_length=64)
+
+
+class OutboundWebhookSweepPayload(BaseModel):
+    limit: int = Field(default=50, ge=1, le=200)
+
+
 @job_registry.register(
     job_type="system.heartbeat",
     payload_model=HeartbeatPayload,
@@ -382,4 +399,113 @@ async def handle_billing_dunning_check(
         commit=True,
     )
     log_structured(ctx.logger, logging.INFO, "handler_billing_dunning_check", job_id=ctx.job.id, **out)
+    return out
+
+
+@job_registry.register(
+    job_type="etims.submit_queue",
+    payload_model=EtimsQueuePayload,
+    description="Enqueues eligible issued invoices and processes pending eTIMS compliance queue items.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_etims_submit_queue(
+    ctx: JobExecutionContext, payload: EtimsQueuePayload
+) -> Dict[str, Any]:
+    from app.services.etims_queue_service import EtimsQueueService
+
+    enq = {"scanned": 0, "enqueued": 0, "already_queued": 0}
+    if payload.enqueue_eligible:
+        enq = await EtimsQueueService.enqueue_eligible_invoices(
+            db=ctx.db,
+            tenant_id=ctx.job.tenant_id,
+            commit=True,
+        )
+    proc = {"checked": 0}
+    if payload.process_pending:
+        proc = await EtimsQueueService.process_queue(
+            db=ctx.db,
+            tenant_id=ctx.job.tenant_id,
+            commit=True,
+        )
+    out = {"enqueue": enq, "process": proc}
+    log_structured(ctx.logger, logging.INFO, "handler_etims_submit_queue", job_id=ctx.job.id, **enq)
+    return out
+
+
+@job_registry.register(
+    job_type="reports.dispatch_scheduled",
+    payload_model=ScheduledReportsPayload,
+    description="Generates and emails scheduled financial reports (Daily/Weekly/Monthly) via SMTP.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_reports_dispatch_scheduled(
+    ctx: JobExecutionContext, payload: ScheduledReportsPayload
+) -> Dict[str, Any]:
+    from app.services.reporting_service import ReportingService
+
+    as_of = datetime.fromisoformat(payload.as_of_iso) if payload.as_of_iso else None
+    out = await ReportingService.dispatch_scheduled_reports(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        as_of=as_of,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_reports_dispatch_scheduled", job_id=ctx.job.id, **out)
+    return out
+
+
+@job_registry.register(
+    job_type="webhooks.deliver",
+    payload_model=OutboundWebhookDeliverPayload,
+    description="Delivers a single HMAC-signed outbound tenant webhook event.",
+    default_max_attempts=1,
+    default_backoff_seconds=30,
+    tenant_scoped=True,
+)
+async def handle_outbound_webhook_deliver(
+    ctx: JobExecutionContext, payload: OutboundWebhookDeliverPayload
+) -> Dict[str, Any]:
+    from app.services.outbound_webhook_service import OutboundWebhookService
+
+    delivery = await OutboundWebhookService.deliver_single(
+        db=ctx.db,
+        delivery_id=payload.delivery_id,
+        schedule_retry_job=True,
+        commit=True,
+    )
+    out = {
+        "delivery_id": delivery.id,
+        "event_type": delivery.event_type,
+        "status": delivery.status,
+        "attempts": delivery.attempts,
+        "response_status_code": delivery.response_status_code,
+    }
+    log_structured(ctx.logger, logging.INFO, "handler_outbound_webhook_deliver", job_id=ctx.job.id, **out)
+    return out
+
+
+@job_registry.register(
+    job_type="webhooks.retry_sweep",
+    payload_model=OutboundWebhookSweepPayload,
+    description="Sweeps due pending/retrying outbound tenant webhook deliveries.",
+    default_max_attempts=3,
+    default_backoff_seconds=30,
+    tenant_scoped=False,
+)
+async def handle_outbound_webhook_retry_sweep(
+    ctx: JobExecutionContext, payload: OutboundWebhookSweepPayload
+) -> Dict[str, Any]:
+    from app.services.outbound_webhook_service import OutboundWebhookService
+
+    out = await OutboundWebhookService.sweep_due_deliveries(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        limit=payload.limit,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_outbound_webhook_sweep", job_id=ctx.job.id, **out)
     return out

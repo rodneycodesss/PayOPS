@@ -19,6 +19,8 @@ from app.models.reconciliation import (
 )
 from app.models.accounting import ChartOfAccounts, JournalEntry, LedgerEntry
 from app.models.tax import TaxConfiguration, TaxSubmission
+from app.models.reports import ReportSchedule, GeneratedReport
+from app.models.webhooks_outbound import TenantWebhookEndpoint, OutboundWebhookDelivery
 from app.models.notifications import Notification, AutomationJob
 from app.models.subscriptions import (
     TenantSubscription,
@@ -71,6 +73,10 @@ __all__ = [
     "LedgerEntry",
     "TaxConfiguration",
     "TaxSubmission",
+    "ReportSchedule",
+    "GeneratedReport",
+    "TenantWebhookEndpoint",
+    "OutboundWebhookDelivery",
     "Notification",
     "AutomationJob",
     "TenantSubscription",

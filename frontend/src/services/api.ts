@@ -96,3 +96,48 @@ export async function apiRequest<T>(
 
   return response.json();
 }
+
+export async function apiDownload(endpoint: string, fallbackFilename: string): Promise<void> {
+  const token = localStorage.getItem('access_token');
+  const headers = new Headers();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  let response = await fetch(`${API_BASE}${endpoint}`, { headers });
+  if (response.status === 401) {
+    const refreshToken = localStorage.getItem('refresh_token');
+    if (refreshToken) {
+      const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      if (refreshRes.ok) {
+        const data = await refreshRes.json();
+        localStorage.setItem('access_token', data.access_token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        headers.set('Authorization', `Bearer ${data.access_token}`);
+        response = await fetch(`${API_BASE}${endpoint}`, { headers });
+      }
+    }
+  }
+
+  if (!response.ok) {
+    throw new ApiError(response.status, await extractErrorMessage(response));
+  }
+
+  const blob = await response.blob();
+  const disp = response.headers.get('Content-Disposition') || '';
+  const match = disp.match(/filename="?([^"]+)"?/i);
+  const filename = match ? match[1] : fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}

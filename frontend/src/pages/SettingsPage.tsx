@@ -19,6 +19,12 @@ import {
   TrendingUp,
   BellRing,
   Check,
+  Webhook,
+  Send,
+  RotateCcw,
+  Trash2,
+  Copy,
+  Plus,
 } from 'lucide-react';
 import { useAuth } from '../features/auth/AuthContext';
 import { apiRequest } from '../services/api';
@@ -200,6 +206,34 @@ interface BillingOverviewData {
   invoices: BillingInvoiceItem[];
 }
 
+interface WebhookEndpointItem {
+  id: string;
+  name: string;
+  url: string;
+  description?: string | null;
+  subscribed_events: string[];
+  secret_hint: string;
+  is_active: boolean;
+  failure_count: number;
+  last_delivered_at?: string | null;
+  created_at: string;
+}
+
+interface WebhookDeliveryItem {
+  id: string;
+  endpoint_id: string;
+  event_type: string;
+  event_id: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  next_retry_at?: string | null;
+  response_status_code?: number | null;
+  last_error?: string | null;
+  delivered_at?: string | null;
+  created_at: string;
+}
+
 export const SettingsPage: React.FC = () => {
   const { user, tenant, refreshUser, enable2FA, disable2FA } = useAuth();
   const [registeredName, setRegisteredName] = useState(tenant?.name || 'Rodstar Tech Devs Ltd');
@@ -249,11 +283,29 @@ export const SettingsPage: React.FC = () => {
     user?.roles?.includes('owner') ||
     user?.email?.includes('admin');
 
-  const [activeTab, setActiveTab] = useState<'settings' | 'billing' | 'admin_ops'>('settings');
+  const [activeTab, setActiveTab] = useState<'settings' | 'billing' | 'webhooks' | 'admin_ops'>('settings');
   const [adminJobs, setAdminJobs] = useState<ProvisioningJob[]>([]);
   const [adminOrphans, setAdminOrphans] = useState<OrphanItem[]>([]);
   const [adminAuditEvents, setAdminAuditEvents] = useState<AuditEvent[]>([]);
   const [isLoadingAdmin, setIsLoadingAdmin] = useState(false);
+
+  // Outbound Webhooks State
+  const [webhookEndpoints, setWebhookEndpoints] = useState<WebhookEndpointItem[]>([]);
+  const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDeliveryItem[]>([]);
+  const [isLoadingWebhooks, setIsLoadingWebhooks] = useState(false);
+  const [isWebhookModalOpen, setIsWebhookModalOpen] = useState(false);
+  const [whName, setWhName] = useState('');
+  const [whUrl, setWhUrl] = useState('');
+  const [whDescription, setWhDescription] = useState('');
+  const [whEvents, setWhEvents] = useState<string[]>([
+    'payment.succeeded',
+    'collection.cleared',
+    'invoice.issued',
+    'reconciliation.matched',
+    'etims.updated',
+  ]);
+  const [revealedWebhookSecret, setRevealedWebhookSecret] = useState<string | null>(null);
+  const [isSavingWebhook, setIsSavingWebhook] = useState(false);
 
   // Plan, Billing & Metering State
   const [billingOverview, setBillingOverview] = useState<BillingOverviewData | null>(null);
@@ -347,8 +399,118 @@ export const SettingsPage: React.FC = () => {
       loadAdminData();
     } else if (activeTab === 'billing') {
       loadBillingOverview();
+    } else if (activeTab === 'webhooks') {
+      loadWebhooksData();
     }
   }, [activeTab]);
+
+  const loadWebhooksData = async () => {
+    try {
+      setIsLoadingWebhooks(true);
+      const [eps, dels] = await Promise.all([
+        apiRequest<WebhookEndpointItem[]>('/webhooks/endpoints').catch(() => []),
+        apiRequest<WebhookDeliveryItem[]>('/webhooks/deliveries?limit=30').catch(() => []),
+      ]);
+      setWebhookEndpoints(eps || []);
+      setWebhookDeliveries(dels || []);
+    } finally {
+      setIsLoadingWebhooks(false);
+    }
+  };
+
+  const handleCreateWebhookEndpoint = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setIsSavingWebhook(true);
+      const created = await apiRequest<WebhookEndpointItem & { signing_secret?: string }>(
+        '/webhooks/endpoints',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: whName.trim(),
+            url: whUrl.trim(),
+            description: whDescription.trim() || undefined,
+            subscribed_events: whEvents,
+          }),
+        }
+      );
+      if (created.signing_secret) {
+        setRevealedWebhookSecret(created.signing_secret);
+      }
+      setIsWebhookModalOpen(false);
+      setWhName('');
+      setWhUrl('');
+      setWhDescription('');
+      await loadWebhooksData();
+      showToast('Webhook endpoint created. Save the signing secret shown above.');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to create webhook endpoint.');
+    } finally {
+      setIsSavingWebhook(false);
+    }
+  };
+
+  const handleToggleWebhookEndpoint = async (ep: WebhookEndpointItem) => {
+    try {
+      await apiRequest(`/webhooks/endpoints/${ep.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: !ep.is_active }),
+      });
+      await loadWebhooksData();
+    } catch (err: any) {
+      showToast(err.message || 'Unable to update endpoint status.');
+    }
+  };
+
+  const handleRotateWebhookSecret = async (epId: string) => {
+    try {
+      const updated = await apiRequest<WebhookEndpointItem & { signing_secret?: string }>(
+        `/webhooks/endpoints/${epId}/rotate-secret`,
+        { method: 'POST' }
+      );
+      if (updated.signing_secret) {
+        setRevealedWebhookSecret(updated.signing_secret);
+      }
+      await loadWebhooksData();
+      showToast('Signing secret rotated.');
+    } catch (err: any) {
+      showToast(err.message || 'Could not rotate secret.');
+    }
+  };
+
+  const handleTestWebhookEndpoint = async (epId: string) => {
+    try {
+      const del = await apiRequest<WebhookDeliveryItem>(`/webhooks/endpoints/${epId}/test`, {
+        method: 'POST',
+      });
+      await loadWebhooksData();
+      showToast(`Test webhook status: ${del.status} (HTTP ${del.response_status_code || 'N/A'})`);
+    } catch (err: any) {
+      showToast(err.message || 'Test webhook dispatch failed.');
+    }
+  };
+
+  const handleDeleteWebhookEndpoint = async (epId: string) => {
+    try {
+      await apiRequest(`/webhooks/endpoints/${epId}`, { method: 'DELETE' });
+      await loadWebhooksData();
+      showToast('Webhook endpoint removed.');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to remove endpoint.');
+    }
+  };
+
+  const handleReplayWebhookDelivery = async (deliveryId: string) => {
+    try {
+      const del = await apiRequest<WebhookDeliveryItem>(`/webhooks/deliveries/${deliveryId}/replay`, {
+        method: 'POST',
+      });
+      await loadWebhooksData();
+      showToast(`Replay finished with status: ${del.status}`);
+    } catch (err: any) {
+      showToast(err.message || 'Replay failed.');
+    }
+  };
 
   const loadBillingOverview = async () => {
     try {
@@ -662,6 +824,17 @@ export const SettingsPage: React.FC = () => {
           >
             <CreditCard className="w-3.5 h-3.5" />
             <span>Plan &amp; Billing</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('webhooks')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 ${
+              activeTab === 'webhooks'
+                ? 'bg-white text-slate-950 shadow-sm'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Webhook className="w-3.5 h-3.5" />
+            <span>Webhooks</span>
           </button>
           {isSuperAdmin && (
             <button
@@ -1363,6 +1536,211 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
         </div>
+      ) : activeTab === 'webhooks' ? (
+        <div className="space-y-6">
+          {/* Header Banner */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-xl font-bold text-slate-950 flex items-center space-x-2">
+                <Webhook className="w-5 h-5 text-[#16A6D9]" />
+                <span>Outbound Tenant Webhooks</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Receive HMAC-SHA256 signed real-time notifications (<code className="font-mono">X-PayOps-Signature</code>) when payments clear, invoices issue, or eTIMS updates occur.
+              </p>
+            </div>
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={loadWebhooksData}
+                className="p-2.5 rounded-xl border border-slate-200 text-slate-600 hover:text-slate-950"
+              >
+                <RefreshCw className={`w-4 h-4 ${isLoadingWebhooks ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsWebhookModalOpen(true)}
+                className="px-4 py-2.5 rounded-xl bg-[#080D18] hover:bg-slate-900 text-white text-xs font-bold flex items-center space-x-1.5 shadow-sm"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add Endpoint</span>
+              </button>
+            </div>
+          </div>
+
+          {revealedWebhookSecret && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs space-y-1">
+                <div className="font-bold text-emerald-950">Copy Your HMAC Signing Secret (Shown Once)</div>
+                <div className="font-mono text-emerald-800 break-all">{revealedWebhookSecret}</div>
+              </div>
+              <div className="flex items-center space-x-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(revealedWebhookSecret);
+                    showToast('Signing secret copied to clipboard.');
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-700 text-white text-xs font-bold inline-flex items-center space-x-1"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRevealedWebhookSecret(null)}
+                  className="px-3 py-1.5 rounded-xl border border-emerald-300 text-emerald-800 text-xs font-semibold"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Registered Endpoints */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm space-y-4">
+            <h3 className="text-base font-bold text-slate-950">Registered Webhook Endpoints</h3>
+            <div className="overflow-x-auto text-xs">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-slate-100 text-slate-400">
+                    <th className="pb-3 font-normal">Name &amp; URL</th>
+                    <th className="pb-3 font-normal">Events</th>
+                    <th className="pb-3 font-normal">Secret</th>
+                    <th className="pb-3 font-normal">Status</th>
+                    <th className="pb-3 font-normal text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {webhookEndpoints.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-slate-400">
+                        No outbound webhook endpoints registered yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    webhookEndpoints.map((ep) => (
+                      <tr key={ep.id}>
+                        <td className="py-3 pr-4">
+                          <div className="font-bold text-slate-900">{ep.name}</div>
+                          <div className="font-mono text-[11px] text-slate-500 break-all">{ep.url}</div>
+                        </td>
+                        <td className="py-3 pr-4">
+                          <div className="flex flex-wrap gap-1">
+                            {ep.subscribed_events.map((ev) => (
+                              <span key={ev} className="px-2 py-0.5 rounded bg-slate-100 font-mono text-[10px]">
+                                {ev}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-4 font-mono text-slate-500">{ep.secret_hint}</td>
+                        <td className="py-3 pr-4">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleWebhookEndpoint(ep)}
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                              ep.is_active ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
+                            }`}
+                          >
+                            {ep.is_active ? 'ACTIVE' : 'PAUSED'}
+                          </button>
+                        </td>
+                        <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleTestWebhookEndpoint(ep.id)}
+                            className="px-2.5 py-1 rounded-lg bg-[#080D18] text-white font-semibold inline-flex items-center space-x-1"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>Test</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRotateWebhookSecret(ep.id)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold inline-flex items-center space-x-1"
+                          >
+                            <Key className="w-3 h-3" />
+                            <span>Rotate</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWebhookEndpoint(ep.id)}
+                            className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 inline-flex items-center"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Delivery Logs */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm space-y-4">
+            <h3 className="text-base font-bold text-slate-950">Delivery Attempts &amp; Retry Log</h3>
+            <div className="overflow-x-auto text-xs">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-slate-100 text-slate-400">
+                    <th className="pb-3 font-normal">Event</th>
+                    <th className="pb-3 font-normal">Status</th>
+                    <th className="pb-3 font-normal">HTTP</th>
+                    <th className="pb-3 font-normal">Attempts</th>
+                    <th className="pb-3 font-normal">Last Error</th>
+                    <th className="pb-3 font-normal text-right">Replay</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {webhookDeliveries.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        No outbound webhook deliveries recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    webhookDeliveries.map((d) => (
+                      <tr key={d.id}>
+                        <td className="py-3 font-mono font-semibold text-slate-900">{d.event_type}</td>
+                        <td className="py-3">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                              d.status === 'DELIVERED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : d.status === 'DEAD' || d.status === 'FAILED'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {d.status}
+                          </span>
+                        </td>
+                        <td className="py-3 font-mono">{d.response_status_code || '—'}</td>
+                        <td className="py-3 font-mono">
+                          {d.attempts}/{d.max_attempts}
+                        </td>
+                        <td className="py-3 text-rose-600 max-w-xs truncate">{d.last_error || '—'}</td>
+                        <td className="py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleReplayWebhookDelivery(d.id)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold inline-flex items-center space-x-1"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Replay</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       ) : (
         /* Platform Admin Operations View (PayOps Staff Only) */
         <div className="space-y-6">
@@ -1985,6 +2363,90 @@ export const SettingsPage: React.FC = () => {
                   className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
                 >
                   {isSubmittingBilling ? 'Activating...' : 'Confirm Payment & Activate'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* MODAL 6: Create Outbound Webhook Endpoint */}
+      {isWebhookModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-6 text-slate-900 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="text-base font-extrabold text-slate-950">Add Webhook Endpoint</h3>
+              <button
+                type="button"
+                onClick={() => setIsWebhookModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateWebhookEndpoint} className="space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Endpoint Name</label>
+                <input
+                  type="text"
+                  required
+                  value={whName}
+                  onChange={(e) => setWhName(e.target.value)}
+                  placeholder="ERP Sync Receiver"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Target URL (HTTPS)</label>
+                <input
+                  type="url"
+                  required
+                  value={whUrl}
+                  onChange={(e) => setWhUrl(e.target.value)}
+                  placeholder="https://erp.example.co.ke/webhooks/payops"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1.5">Subscribed Events</label>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {[
+                    'payment.succeeded',
+                    'collection.cleared',
+                    'invoice.issued',
+                    'reconciliation.matched',
+                    'etims.updated',
+                  ].map((ev) => (
+                    <label key={ev} className="flex items-center space-x-2 text-slate-700 font-mono">
+                      <input
+                        type="checkbox"
+                        checked={whEvents.includes(ev)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setWhEvents([...whEvents, ev]);
+                          } else {
+                            setWhEvents(whEvents.filter((item) => item !== ev));
+                          }
+                        }}
+                      />
+                      <span>{ev}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-end space-x-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsWebhookModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingWebhook}
+                  className="px-5 py-2 rounded-xl bg-[#080D18] text-white font-bold"
+                >
+                  {isSavingWebhook ? 'Creating...' : 'Create Endpoint'}
                 </button>
               </div>
             </form>

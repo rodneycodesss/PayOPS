@@ -626,6 +626,26 @@ class ReconciliationService:
             ex.resolution_notes = f"Auto-resolved via {rule_applied}"
             ex.resolved_at = datetime.now(timezone.utc)
 
+        from app.services.outbound_webhook_service import OutboundWebhookService
+
+        await OutboundWebhookService.emit_event(
+            db=db,
+            tenant_id=payment.tenant_id,
+            event_type="reconciliation.matched",
+            event_id=f"reconciliation.matched:{match.id}",
+            data={
+                "match_id": match.id,
+                "payment_id": payment.id,
+                "invoice_id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "matched_amount": str(allocation_amount),
+                "rule_applied": rule_applied,
+                "confidence": confidence,
+                "invoice_status": invoice.status,
+            },
+            commit=False,
+        )
+
         return allocation_amount
 
     @classmethod

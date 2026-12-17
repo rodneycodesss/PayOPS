@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, Optional
-from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String, Text, Index, JSON
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, Index, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, TimestampMixin, TenantMixin
@@ -30,11 +30,17 @@ class TaxSubmission(Base, TimestampMixin, TenantMixin):
     tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
     invoice_id: Mapped[str] = mapped_column(String(36), ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True)
     
-    # ETIMS_MANUAL, ETIMS_OSCU, ETIMS_VSCU
+    # Provider class or mode identifier: ManualReviewTaxAdapter, KRAOSCUAdapter, KRAVSCUAdapter, ETIMS_MANUAL, etc.
     provider: Mapped[str] = mapped_column(String(50), default="ETIMS_MANUAL", nullable=False)
+    adapter_mode: Mapped[str] = mapped_column(String(30), default="MANUAL", nullable=False)
     
-    # PENDING, SUBMITTED, ACCEPTED, REJECTED, FAILED
+    # PENDING, RETRYING, SUBMITTED, MANUALLY_RECORDED, ACCEPTED, REJECTED, FAILED, NOT_CONFIGURED
     status: Mapped[str] = mapped_column(String(50), default="PENDING", nullable=False, index=True)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     
     control_number: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     qr_code_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -46,5 +52,7 @@ class TaxSubmission(Base, TimestampMixin, TenantMixin):
     submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_tax_sub_tenant_idem"),
         Index("ix_tax_submissions_invoice", "invoice_id", "status"),
+        Index("ix_tax_submissions_queue", "status", "next_retry_at"),
     )
