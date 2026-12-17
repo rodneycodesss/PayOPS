@@ -36,12 +36,12 @@ class Settings(BaseSettings):
 
     # Databases
     DATABASE_URL: str = Field(
-        default="postgresql+asyncpg://u87dc5e24:dbt_tvM5ipIP5Q7lk340j5uiCCDMh2VKJ-pU@db-payops.db.hcode.site:15432/db_payops?ssl=require",
+        default="postgresql+asyncpg://payops_user:postgres@localhost:5432/rodstar_payops",
         description="Async database connection string"
     )
     DATABASE_URL_SYNC: str = Field(
-        default="postgresql+psycopg2://u87dc5e24:dbt_tvM5ipIP5Q7lk340j5uiCCDMh2VKJ-pU@db-payops.db.hcode.site:15432/db_payops?sslmode=require",
-        description="Sync database connection string (for Alembic & Celery)"
+        default="postgresql+psycopg2://payops_user:postgres@localhost:5432/rodstar_payops",
+        description="Sync database connection string (for Alembic)"
     )
 
     @model_validator(mode="after")
