@@ -16,6 +16,7 @@ from app.api.v1.tuma import router as tuma_router, webhook_alias_router as tuma_
 from app.api.v1.billing import router as billing_router
 from app.api.v1.reports import router as reports_router
 from app.api.v1.webhooks import router as webhooks_router
+from app.api.v1.public import router as public_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(auth_router)
@@ -36,3 +37,4 @@ api_v1_router.include_router(tuma_webhook_alias_router)
 api_v1_router.include_router(billing_router)
 api_v1_router.include_router(reports_router)
 api_v1_router.include_router(webhooks_router)
+api_v1_router.include_router(public_router)

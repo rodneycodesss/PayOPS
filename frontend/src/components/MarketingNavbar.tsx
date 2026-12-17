@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Sparkles, Loader2 } from 'lucide-react';
+import { Sparkles, Loader2, Menu, X } from 'lucide-react';
 import { useAuth } from '../features/auth/AuthContext';
 import { Logo } from './Logo';
 
@@ -9,6 +9,7 @@ export const MarketingNavbar: React.FC = () => {
   const navigate = useNavigate();
   const { demoLogin } = useAuth();
   const [isDemoLoading, setIsDemoLoading] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleDemoLogin = async () => {
     try {
@@ -52,6 +53,14 @@ export const MarketingNavbar: React.FC = () => {
           >
             Pricing
           </Link>
+          <Link
+            to="/contact"
+            className={`transition hover:text-white ${
+              location.pathname === '/contact' ? 'text-white' : ''
+            }`}
+          >
+            Contact
+          </Link>
           <Link to="/login" className="transition hover:text-white">
             Log in
           </Link>
@@ -76,12 +85,48 @@ export const MarketingNavbar: React.FC = () => {
 
           <Link
             to="/early-access"
-            className="px-5 py-2.5 rounded-xl bg-[#16A6D9] hover:bg-[#1392C0] text-slate-950 text-sm font-bold transition shadow-lg shadow-[#16A6D9]/20"
+            className="hidden sm:inline-block px-5 py-2.5 rounded-xl bg-[#16A6D9] hover:bg-[#1392C0] text-slate-950 text-sm font-bold transition shadow-lg shadow-[#16A6D9]/20"
+          >
+            Join early access
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => setMobileOpen(!mobileOpen)}
+            aria-label="Toggle navigation menu"
+            className="md:hidden p-2 rounded-xl border border-slate-800 text-slate-300 hover:text-white hover:bg-slate-900"
+          >
+            {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+        </div>
+      </div>
+
+      {mobileOpen && (
+        <div className="md:hidden border-t border-slate-800/80 bg-[#080D18] px-6 py-4 space-y-3 text-sm font-medium text-slate-300">
+          <Link to="/product" onClick={() => setMobileOpen(false)} className="block py-1 hover:text-white">
+            Product
+          </Link>
+          <Link to="/#how-it-works" onClick={() => setMobileOpen(false)} className="block py-1 hover:text-white">
+            How it works
+          </Link>
+          <Link to="/pricing" onClick={() => setMobileOpen(false)} className="block py-1 hover:text-white">
+            Pricing
+          </Link>
+          <Link to="/contact" onClick={() => setMobileOpen(false)} className="block py-1 hover:text-white">
+            Contact
+          </Link>
+          <Link to="/login" onClick={() => setMobileOpen(false)} className="block py-1 hover:text-white">
+            Log in
+          </Link>
+          <Link
+            to="/early-access"
+            onClick={() => setMobileOpen(false)}
+            className="block w-full text-center py-2.5 rounded-xl bg-[#16A6D9] text-slate-950 font-bold"
           >
             Join early access
           </Link>
         </div>
-      </div>
+      )}
     </nav>
   );
 };

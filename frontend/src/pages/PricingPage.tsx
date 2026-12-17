@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { Check } from 'lucide-react';
 import { MarketingNavbar } from '../components/MarketingNavbar';
+import { MarketingFooter } from '../components/MarketingFooter';
 
 export const PricingPage: React.FC = () => {
   const tiers = [
@@ -145,9 +146,7 @@ export const PricingPage: React.FC = () => {
         </div>
       </main>
 
-      <footer className="py-8 px-6 bg-[#080D18] border-t border-slate-900 text-xs text-slate-500 text-center">
-        Rodstar PayOps by Rodstar Tech Devs · rodstartechdevs.co.ke
-      </footer>
+      <MarketingFooter />
     </div>
   );
 };

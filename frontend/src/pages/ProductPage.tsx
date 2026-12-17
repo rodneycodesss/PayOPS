@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Sparkles, ArrowRight, ShieldCheck, Zap, Loader2, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../features/auth/AuthContext';
 import { MarketingNavbar } from '../components/MarketingNavbar';
+import { MarketingFooter } from '../components/MarketingFooter';
 
 export const ProductPage: React.FC = () => {
   const navigate = useNavigate();
@@ -202,9 +203,7 @@ export const ProductPage: React.FC = () => {
         </section>
       </main>
 
-      <footer className="py-8 px-6 bg-[#080D18] border-t border-slate-900 text-xs text-slate-500 text-center">
-        Rodstar PayOps by Rodstar Tech Devs · rodstartechdevs.co.ke
-      </footer>
+      <MarketingFooter />
     </div>
   );
 };

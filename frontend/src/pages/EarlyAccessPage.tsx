@@ -1,17 +1,41 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Logo } from '../components/Logo';
 import { CheckCircle2 } from 'lucide-react';
+import { apiRequest } from '../services/api';
 
 export const EarlyAccessPage: React.FC = () => {
   const [businessName, setBusinessName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [referenceId, setReferenceId] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitted(true);
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const res = await apiRequest<{ reference_id: string }>('/public/contact', {
+        method: 'POST',
+        body: JSON.stringify({
+          inquiry_type: 'EARLY_ACCESS',
+          business_name: businessName.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          topic: 'Early Access Request',
+          message: `Early access onboarding request for ${businessName.trim()}.`,
+        }),
+      });
+      setReferenceId(res.reference_id);
+      setSubmitted(true);
+    } catch (err: any) {
+      setError(err.message || 'Could not submit request. Email enquiries@rodstartechdevs.co.ke.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -50,7 +74,13 @@ export const EarlyAccessPage: React.FC = () => {
                 <span>You're on the priority list!</span>
               </div>
               <p className="text-sm text-emerald-800">
-                Thank you, <b>{businessName}</b>. Our developer operations team will reach out to <b>{email}</b> with onboarding access shortly.
+                Thank you, <b>{businessName}</b>.{' '}
+                {referenceId && (
+                  <>
+                    Reference <span className="font-mono font-bold">{referenceId}</span> is queued and our{' '}
+                  </>
+                )}
+                {!referenceId && 'Our '}developer operations team will reach out to <b>{email}</b> with onboarding access shortly.
               </p>
               <div className="pt-2">
                 <Link
@@ -63,6 +93,11 @@ export const EarlyAccessPage: React.FC = () => {
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-6">
+              {error && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                  {error}
+                </div>
+              )}
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   Business name
@@ -107,15 +142,21 @@ export const EarlyAccessPage: React.FC = () => {
 
               <button
                 type="submit"
-                className="w-full py-4 px-6 rounded-xl bg-[#080D18] hover:bg-slate-900 text-white font-bold text-base transition shadow-xl"
+                disabled={isSubmitting}
+                className="w-full py-4 px-6 rounded-xl bg-[#080D18] hover:bg-slate-900 text-white font-bold text-base transition shadow-xl disabled:opacity-60"
               >
-                Request early access
+                {isSubmitting ? 'Submitting request...' : 'Request early access'}
               </button>
 
-              <div className="pt-2 text-sm text-slate-500">
-                Already have an account?{' '}
-                <Link to="/login" className="text-[#16A6D9] font-semibold hover:underline">
-                  Log in
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-slate-500">
+                <span>
+                  Already have an account?{' '}
+                  <Link to="/login" className="text-[#16A6D9] font-semibold hover:underline">
+                    Log in
+                  </Link>
+                </span>
+                <Link to="/contact" className="text-slate-600 hover:text-slate-900 underline">
+                  Need custom support?
                 </Link>
               </div>
             </form>

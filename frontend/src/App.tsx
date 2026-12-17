@@ -1,15 +1,19 @@
-import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import React, { useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
 import { DashboardLayout } from './layouts/DashboardLayout';
 import { Logo } from './components/Logo';
 
-// Public Pages (Redesign Pages 1, 2, 5, 6, 7)
+// Public Marketing, Trust & Legal Pages
 import { LandingPage } from './pages/LandingPage';
 import { ProductPage } from './pages/ProductPage';
 import { PricingPage } from './pages/PricingPage';
 import { EarlyAccessPage } from './pages/EarlyAccessPage';
+import { ContactPage } from './pages/ContactPage';
+import { SecurityCompliancePage } from './pages/SecurityCompliancePage';
+import { SystemStatusPage } from './pages/SystemStatusPage';
+import { LegalPage } from './pages/LegalPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { LoginPage } from './pages/LoginPage';
 import { VerifyLoginPage } from './pages/VerifyLoginPage';
@@ -91,16 +95,39 @@ const ProtectedDashboard: React.FC = () => {
   return <DashboardLayout />;
 };
 
+const ScrollToTop: React.FC = () => {
+  const { pathname, hash } = useLocation();
+  useEffect(() => {
+    if (hash) {
+      const id = hash.replace('#', '');
+      const el = document.getElementById(id);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth' });
+        return;
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [pathname, hash]);
+  return null;
+};
+
 export const App: React.FC = () => {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <BrowserRouter>
+          <ScrollToTop />
           <Routes>
-            {/* Public Marketing & Onboarding Pages */}
+            {/* Public Marketing, Trust & Onboarding Pages */}
             <Route path="/product" element={<ProductPage />} />
             <Route path="/pricing" element={<PricingPage />} />
             <Route path="/early-access" element={<EarlyAccessPage />} />
+            <Route path="/contact" element={<ContactPage />} />
+            <Route path="/security" element={<SecurityCompliancePage section="security" />} />
+            <Route path="/compliance" element={<SecurityCompliancePage section="compliance" />} />
+            <Route path="/status" element={<SystemStatusPage />} />
+            <Route path="/privacy" element={<LegalPage mode="privacy" />} />
+            <Route path="/terms" element={<LegalPage mode="terms" />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/verify-login" element={<VerifyLoginPage />} />

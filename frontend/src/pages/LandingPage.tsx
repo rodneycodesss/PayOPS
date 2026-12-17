@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { MarketingNavbar } from '../components/MarketingNavbar';
+import { MarketingFooter } from '../components/MarketingFooter';
 import { ArrowRight, CheckCircle2, ArrowUp, Sparkles, Activity, ShieldCheck, Zap, Layers, Smartphone, RefreshCw, ChevronRight } from 'lucide-react';
 
 export const LandingPage: React.FC = () => {
@@ -437,20 +438,8 @@ export const LandingPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Footer (Page 2) */}
-      <footer className="py-10 px-6 bg-[#080D18] border-t border-slate-900 text-xs text-slate-400">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div>
-            Rodstar PayOps by Rodstar Tech Devs ·{' '}
-            <a href="https://rodstartechdevs.co.ke" target="_blank" rel="noreferrer" className="text-slate-300 hover:text-white underline">
-              rodstartechdevs.co.ke
-            </a>
-          </div>
-          <div className="text-slate-500">
-            eTIMS runs in manual review mode. Not yet KRA-certified.
-          </div>
-        </div>
-      </footer>
+      {/* Footer */}
+      <MarketingFooter />
     </div>
   );
 };
