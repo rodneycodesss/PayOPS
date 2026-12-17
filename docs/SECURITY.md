@@ -50,5 +50,18 @@ Security is a primary non-negotiable principle in Rodstar PayOps. As a commercia
 
 ## 5. Audit Logging
 
-- All sensitive mutations (registration, login, MFA activation, profile updates, branch creation, user invitations, and financial postings) write immutable entries into the `audit_logs` table.
+- All sensitive mutations (registration, login, MFA activation, profile updates, branch creation, user invitations, financial postings, subscription dunning actions, manual eTIMS records, and webhook configuration changes) write immutable entries into the `audit_logs` table.
 - Entries capture `tenant_id`, `actor_id`, `actor_email`, `action`, `resource_type`, `resource_id`, diff metadata, IP address, and user agent.
+
+---
+
+## 6. Outbound Webhooks, Internal Cron & Anomaly Monitoring Controls
+
+- **Outbound Tenant Webhook Signing & SSRF Guard:**
+  - Webhook secrets (`whsec_...`) are encrypted at rest with Fernet and only shown once on creation or rotation.
+  - Every delivery includes `X-PayOps-Signature: t=<unix_ts>,v1=<hmac_sha256>` computed over `<ts>.<payload_text>`.
+  - Endpoint validation blocks metadata endpoints (`169.254.169.254`), localhost, and private/loopback IP ranges in production (`APP_ENV=production`) with redirects disabled (`follow_redirects=False`).
+- **Internal Automation Cron Ingress (`/internal/jobs/tick`):**
+  - Protected by shared-secret or timestamped HMAC-SHA256 signature verification (`INTERNAL_CRON_SECRET`), optional CIDR IP allowlist (`INTERNAL_CRON_ALLOWED_IPS`), clock-skew check (`INTERNAL_CRON_MAX_SKEW_SECONDS`), and sliding-window rate limiting (`INTERNAL_CRON_RATE_LIMIT_PER_MIN`).
+- **Continuous Anomaly & Fraud Signal Monitoring (`monitoring.anomaly_check`):**
+  - Detects duplicate payment bursts, transaction amount spikes against a 30-day trailing baseline, inbound/outbound webhook failure spikes, and automation queue/compliance backlogs, logging `SECURITY_ANOMALY_DETECTED` and persisting idempotent operator alerts.

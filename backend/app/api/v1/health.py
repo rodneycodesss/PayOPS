@@ -36,7 +36,7 @@ async def readiness(db: AsyncSession = Depends(get_db)):
             content={
                 "status": "not_ready",
                 "database": "disconnected",
-                "error": str(e)
+                "error": str(e) if settings.DEBUG else "Database connectivity check failed",
             }
         )
 

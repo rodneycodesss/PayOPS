@@ -11,6 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings2,
+  ShieldAlert,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
@@ -99,6 +100,32 @@ interface HandlerSpec {
   tenant_scoped: boolean;
 }
 
+interface HealthAlertItem {
+  id: string;
+  event_type: string;
+  subject: string;
+  message: string;
+  metadata: Record<string, any>;
+  status: string;
+  created_at: string;
+}
+
+interface HealthAlertsData {
+  status: 'healthy' | 'degraded';
+  checked_at: string;
+  database: { connected: boolean; latency_ms: number };
+  queue: { queued: number; failed_retrying: number; dead_letter: number };
+  webhooks_24h: {
+    inbound_total: number;
+    inbound_errors: number;
+    outbound_total: number;
+    outbound_delivered: number;
+    outbound_failures: number;
+  };
+  open_reconciliation_exceptions: number;
+  alerts: HealthAlertItem[];
+}
+
 const STATUS_BADGES: Record<string, string> = {
   QUEUED: 'bg-sky-100 text-sky-800',
   RUNNING: 'bg-indigo-100 text-indigo-800',
@@ -123,7 +150,7 @@ const formatDateTime = (iso?: string | null) => {
 };
 
 export const AutomationsPage: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'jobs' | 'schedules' | 'rules'>('jobs');
+  const [activeTab, setActiveTab] = useState<'jobs' | 'schedules' | 'rules' | 'alerts'>('jobs');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
   const [summary, setSummary] = useState<QueueSummary | null>(null);
@@ -131,6 +158,8 @@ export const AutomationsPage: React.FC = () => {
   const [schedules, setSchedules] = useState<ScheduledTaskRecord[]>([]);
   const [rules, setRules] = useState<AutomationRuleRecord[]>([]);
   const [handlers, setHandlers] = useState<HandlerSpec[]>([]);
+  const [healthAlerts, setHealthAlerts] = useState<HealthAlertsData | null>(null);
+  const [isScanningAnomalies, setIsScanningAnomalies] = useState(false);
 
   const [selectedJob, setSelectedJob] = useState<JobDetail | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -147,18 +176,20 @@ export const AutomationsPage: React.FC = () => {
     setIsLoading(true);
     try {
       const query = filterStatus === 'ALL' ? '' : `?status_filter=${encodeURIComponent(filterStatus)}`;
-      const [sumRes, jobsRes, schedRes, rulesRes, handlersRes] = await Promise.all([
+      const [sumRes, jobsRes, schedRes, rulesRes, handlersRes, alertsRes] = await Promise.all([
         apiRequest<QueueSummary>('/automations/summary'),
         apiRequest<JobRecord[]>(`/automations/native-jobs${query}`),
         apiRequest<ScheduledTaskRecord[]>('/automations/schedules'),
         apiRequest<AutomationRuleRecord[]>('/automations/rules'),
         apiRequest<HandlerSpec[]>('/automations/handlers'),
+        apiRequest<HealthAlertsData>('/automations/health-alerts').catch(() => null),
       ]);
       setSummary(sumRes);
       setJobs(jobsRes);
       setSchedules(schedRes);
       setRules(rulesRes);
       setHandlers(handlersRes.filter((h) => h.tenant_scoped));
+      if (alertsRes) setHealthAlerts(alertsRes);
     } catch (err: any) {
       showToast('error', err.message || 'Failed to load automation queue data.');
     } finally {
@@ -266,6 +297,25 @@ export const AutomationsPage: React.FC = () => {
       showToast('error', err.message || 'Failed to update rule.');
     } finally {
       setActionBusyId(null);
+    }
+  };
+
+  const handleRunAnomalyScan = async () => {
+    setIsScanningAnomalies(true);
+    try {
+      const res = await apiRequest<{ signals_detected: number; alerts_emitted: number }>(
+        '/automations/health-alerts/scan',
+        { method: 'POST' }
+      );
+      showToast(
+        'success',
+        `Anomaly scan complete (${res.signals_detected} signals detected, ${res.alerts_emitted} new alerts).`
+      );
+      await loadAutomationData();
+    } catch (err: any) {
+      showToast('error', err.message || 'Anomaly scan failed.');
+    } finally {
+      setIsScanningAnomalies(false);
     }
   };
 
@@ -405,6 +455,19 @@ export const AutomationsPage: React.FC = () => {
         >
           <Settings2 className="w-3.5 h-3.5" />
           <span>Automation Rules ({rules.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('alerts')}
+          className={`px-4 py-2 text-xs font-bold rounded-t-xl transition flex items-center space-x-2 ${
+            activeTab === 'alerts'
+              ? 'bg-[#080D18] text-white'
+              : 'text-slate-600 hover:text-slate-950'
+          }`}
+        >
+          <ShieldAlert className="w-3.5 h-3.5" />
+          <span>Health &amp; Alerts ({healthAlerts?.alerts.length ?? 0})</span>
         </button>
       </div>
 
@@ -616,6 +679,98 @@ export const AutomationsPage: React.FC = () => {
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {activeTab === 'alerts' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center space-x-2">
+                <h2 className="text-lg font-bold text-slate-950">System Health &amp; Anomaly Detection</h2>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                    healthAlerts?.status === 'degraded'
+                      ? 'bg-rose-100 text-rose-800'
+                      : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  {healthAlerts?.status || 'healthy'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                Monitors duplicate payment bursts, transaction amount spikes, inbound/outbound webhook failures, and dead-letter queue backlogs.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunAnomalyScan}
+              disabled={isScanningAnomalies}
+              className="px-4 py-2.5 rounded-xl bg-[#080D18] hover:bg-slate-900 text-white text-xs font-bold flex items-center space-x-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isScanningAnomalies ? 'animate-spin' : ''}`} />
+              <span>{isScanningAnomalies ? 'Scanning...' : 'Run Anomaly Scan'}</span>
+            </button>
+          </div>
+
+          {healthAlerts && (
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
+              <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
+                <div className="text-slate-400 uppercase font-semibold">PostgreSQL DB</div>
+                <div className="text-lg font-bold text-slate-900 mt-1">
+                  {healthAlerts.database.connected ? 'Connected' : 'Unreachable'}
+                </div>
+                <div className="text-slate-500 mt-0.5 font-mono">{healthAlerts.database.latency_ms} ms ping</div>
+              </div>
+              <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
+                <div className="text-slate-400 uppercase font-semibold">Inbound Webhooks (24h)</div>
+                <div className="text-lg font-bold text-slate-900 mt-1">
+                  {healthAlerts.webhooks_24h.inbound_total} received
+                </div>
+                <div className="text-slate-500 mt-0.5">{healthAlerts.webhooks_24h.inbound_errors} errors</div>
+              </div>
+              <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
+                <div className="text-slate-400 uppercase font-semibold">Outbound Webhooks (24h)</div>
+                <div className="text-lg font-bold text-slate-900 mt-1">
+                  {healthAlerts.webhooks_24h.outbound_delivered} delivered
+                </div>
+                <div className="text-slate-500 mt-0.5">{healthAlerts.webhooks_24h.outbound_failures} failures/retrying</div>
+              </div>
+              <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
+                <div className="text-slate-400 uppercase font-semibold">Open Recon Exceptions</div>
+                <div className="text-lg font-bold text-slate-900 mt-1">
+                  {healthAlerts.open_reconciliation_exceptions}
+                </div>
+                <div className="text-slate-500 mt-0.5">{healthAlerts.queue.dead_letter} dead-letter jobs</div>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-sm space-y-4">
+            <h3 className="text-base font-bold text-slate-950">Persisted Security &amp; Anomaly Alerts</h3>
+            {(!healthAlerts || healthAlerts.alerts.length === 0) ? (
+              <p className="text-xs text-slate-400 py-8 text-center">
+                No anomaly or fraud signals recorded. All payment, webhook, and queue pipelines are operating normally.
+              </p>
+            ) : (
+              <div className="space-y-3 text-xs">
+                {healthAlerts.alerts.map((a) => (
+                  <div key={a.id} className="p-4 rounded-2xl border border-amber-200 bg-amber-50/50 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-950">{a.subject}</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {formatDateTime(a.created_at)}
+                      </span>
+                    </div>
+                    <p className="text-slate-700">{a.message}</p>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      Signal: {a.event_type} · Status: {a.status}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

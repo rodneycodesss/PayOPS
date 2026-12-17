@@ -83,6 +83,10 @@ class OutboundWebhookSweepPayload(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
 
 
+class MonitoringAnomalyPayload(BaseModel):
+    as_of_iso: Optional[str] = Field(default=None, max_length=40)
+
+
 @job_registry.register(
     job_type="system.heartbeat",
     payload_model=HeartbeatPayload,
@@ -508,4 +512,28 @@ async def handle_outbound_webhook_retry_sweep(
         commit=True,
     )
     log_structured(ctx.logger, logging.INFO, "handler_outbound_webhook_sweep", job_id=ctx.job.id, **out)
+    return out
+
+
+@job_registry.register(
+    job_type="monitoring.anomaly_check",
+    payload_model=MonitoringAnomalyPayload,
+    description="Scans duplicate bursts, amount spikes, webhook failure spikes, and queue dead-letter backlogs.",
+    default_max_attempts=3,
+    default_backoff_seconds=60,
+    tenant_scoped=False,
+)
+async def handle_monitoring_anomaly_check(
+    ctx: JobExecutionContext, payload: MonitoringAnomalyPayload
+) -> Dict[str, Any]:
+    from app.services.monitoring_service import MonitoringService
+
+    as_of = datetime.fromisoformat(payload.as_of_iso) if payload.as_of_iso else None
+    out = await MonitoringService.run_anomaly_checks(
+        db=ctx.db,
+        tenant_id=ctx.job.tenant_id,
+        as_of=as_of,
+        commit=True,
+    )
+    log_structured(ctx.logger, logging.INFO, "handler_monitoring_anomaly_check", job_id=ctx.job.id, **out)
     return out

@@ -361,6 +361,32 @@ async def evaluate_tenant_trial(
     )
 
 
+@router.get("/health-alerts")
+async def get_health_and_anomaly_alerts(
+    context: TenantContext = Depends(require_any_permission("automation:view", "automation:manage", "audit:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns database/queue/webhook health telemetry and persisted fraud/anomaly alerts."""
+    from app.services.monitoring_service import MonitoringService
+
+    return await MonitoringService.get_tenant_health_and_alerts(db=db, tenant_id=context.tenant_id)
+
+
+@router.post("/health-alerts/scan")
+async def scan_tenant_anomalies_now(
+    context: TenantContext = Depends(require_any_permission("automation:run", "automation:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Executes anomaly & fraud-signal scan immediately for this tenant."""
+    from app.services.monitoring_service import MonitoringService
+
+    return await MonitoringService.evaluate_tenant_anomalies(
+        db=db,
+        tenant_id=context.tenant_id,
+        commit=True,
+    )
+
+
 # WF12: Daily Financial Executive Summary
 @router.get("/reports/daily-summary")
 async def get_daily_financial_summary(

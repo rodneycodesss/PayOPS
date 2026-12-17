@@ -53,10 +53,52 @@ async def tuma_webhook_callback(
 ):
     """
     Inbound asynchronous webhook callback listener for Tuma API Payment Gateway STK Push responses.
+    Captures raw body FIRST, validates optional HMAC signature, and rejects malformed JSON safely.
     """
+    import json as _json
+    from app.core.config import settings
+    from app.services.webhook_ingest_service import WebhookIngestService
+
     raw_body = await request.body()
     raw_str = raw_body.decode("utf-8", errors="replace")
-    payload = await request.json()
+    hdrs = dict(request.headers)
+
+    sig_ok, auth_status = WebhookIngestService.verify_hmac_signature(
+        raw_body=raw_body,
+        headers=hdrs,
+        secret=settings.TUMA_WEBHOOK_SECRET,
+        require_signature=settings.TUMA_REQUIRE_WEBHOOK_SIGNATURE,
+    )
+    if not sig_ok:
+        await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="TUMA",
+            event_type="STK_CALLBACK",
+            raw_body_str=raw_str,
+            headers=hdrs,
+            payload=None,
+            commit=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Webhook signature verification failed ({auth_status}).",
+        )
+
+    try:
+        payload = _json.loads(raw_str) if raw_str.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+    except Exception:
+        await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="TUMA",
+            event_type="STK_CALLBACK",
+            raw_body_str=raw_str,
+            headers=hdrs,
+            payload=None,
+            commit=True,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed webhook JSON payload.")
 
     # Process callback idempotently with raw-first storage
     payment = await PaymentService.process_tuma_callback(
@@ -64,7 +106,7 @@ async def tuma_webhook_callback(
         tenant_id=None,  # Resolved automatically from in-flight checkout request
         callback_payload=payload,
         raw_payload_str=raw_str,
-        headers=dict(request.headers),
+        headers=hdrs,
     )
     return {
         "status": "success",
@@ -84,16 +126,35 @@ async def daraja_stk_callback(
     Inbound asynchronous callback listener for Safaricom Daraja STK Push responses.
     Handles CustomerPayBillOnline and CustomerBuyGoodsOnline callback payloads.
     """
+    import json as _json
+    from app.services.webhook_ingest_service import WebhookIngestService
+
     raw_body = await request.body()
     raw_str = raw_body.decode("utf-8", errors="replace")
-    payload = await request.json()
+    hdrs = dict(request.headers)
+
+    try:
+        payload = _json.loads(raw_str) if raw_str.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+    except Exception:
+        await WebhookIngestService.persist_raw_webhook_first(
+            db=db,
+            provider="DARAJA",
+            event_type="STK_CALLBACK",
+            raw_body_str=raw_str,
+            headers=hdrs,
+            payload=None,
+            commit=True,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed webhook JSON payload.")
 
     payment = await PaymentService.process_tuma_callback(
         db=db,
         tenant_id=None,
         callback_payload=payload,
         raw_payload_str=raw_str,
-        headers=dict(request.headers),
+        headers=hdrs,
     )
     return {
         "ResultCode": 0,

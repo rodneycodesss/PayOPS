@@ -133,6 +133,22 @@ DEFAULT_TENANT_RULES: List[Dict[str, Any]] = [
         "is_enabled": True,
         "config_json": {"cron": "*/2 * * * *"},
     },
+    {
+        "rule_key": "monitoring_anomaly_check",
+        "name": "Anomaly & Fraud Signal Scanner",
+        "description": "Detects duplicate bursts, unusual amount spikes, failed webhook spikes, and dead-letter backlogs.",
+        "job_type": "monitoring.anomaly_check",
+        "is_enabled": True,
+        "config_json": {
+            "duplicate_burst_count": 3,
+            "duplicate_burst_minutes": 15,
+            "spike_multiplier": 3.0,
+            "spike_min_amount_kes": 100000.0,
+            "webhook_failure_threshold": 3,
+            "backlog_minutes": 15,
+            "cron": "*/30 * * * *",
+        },
+    },
 ]
 
 DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
@@ -251,6 +267,15 @@ DEFAULT_TENANT_SCHEDULES: List[Dict[str, Any]] = [
         "job_type": "webhooks.retry_sweep",
         "cron_expression": "*/2 * * * *",
         "payload": {"limit": 50},
+        "is_active": True,
+    },
+    {
+        "task_key": "monitoring_anomaly_scan",
+        "name": "Health & Fraud Signal Anomaly Scan",
+        "description": "Runs periodic duplicate-burst, amount-spike, webhook-failure, and queue backlog checks.",
+        "job_type": "monitoring.anomaly_check",
+        "cron_expression": "*/30 * * * *",
+        "payload": {},
         "is_active": True,
     },
 ]

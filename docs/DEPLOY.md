@@ -1,6 +1,8 @@
-# Rodstar PayOps: Production Deployment Guide (Hetzner Cloud VPS)
+# Rodstar PayOps: Production Deployment Guide
 
-This guide documents the end-to-end production deployment of Rodstar PayOps on a Hetzner Cloud VPS running Ubuntu 24.04 LTS.
+> **Host Africa / Single-Process Deployment (Recommended):** For production deployments without Redis, Celery, or n8n using the built-in PostgreSQL automation queue and `POST /internal/jobs/tick` cron worker, see [HOST_AFRICA_DEPLOYMENT.md](./HOST_AFRICA_DEPLOYMENT.md).
+
+This guide documents containerized VPS deployment of Rodstar PayOps on Ubuntu 24.04 LTS.
 
 - **Target Domain:** `payops.rodstartechdevs.co.ke`
 - **Architecture:** FastAPI (Async Python 3.13) + PostgreSQL 16 + Redis 7 + React 18 / Vite (Nginx static bundle) + n8n automation worker + Let's Encrypt SSL.
