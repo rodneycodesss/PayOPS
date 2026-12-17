@@ -43,7 +43,7 @@ export const LandingPage: React.FC = () => {
       if (question.toLowerCase().includes('reconciliation')) {
         ans = "Reconciliation matches payments to invoices automatically by reference, exact amount, customer phone/account, and 3-day date windows. Ambiguous items go to a review queue.";
       } else if (question.toLowerCase().includes('pricing')) {
-        ans = "We offer Starter (single branch), Business (multi-branch, statement import, ledger), and Partner plans for accounting firms.";
+        ans = "Every workspace starts with a 14-day / KSh 80,000 free trial. Paid plans are Starter (KSh 1,499/mo up to KSh 100K volume, 500 SMS), Business (KSh 3,499/mo up to KSh 500K, 1,000 SMS), Growth (KSh 6,999/mo up to KSh 2M, 2,500 SMS), and Scale (KSh 14,999/mo unlimited volume, 5,000 SMS).";
       } else if (question.toLowerCase().includes('early access')) {
         ans = "You can request early access directly via the button in the top right. Onboarding takes under 5 minutes.";
       }

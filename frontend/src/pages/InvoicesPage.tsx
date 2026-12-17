@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Download, X, CheckCircle2, FileCheck2, User } from 'lucide-react';
+import { Download, X, CheckCircle2, FileCheck2, Send, Check } from 'lucide-react';
 import { useAuth } from '../features/auth/AuthContext';
-import { apiRequest } from '../services/api';
+import { apiDownload, apiRequest } from '../services/api';
 
 interface InvoiceSummary {
   id: string;
   number: string;
   customer: string;
+  customerEmail?: string;
   customerId?: string;
   subtotal: string;
   vat: string;
@@ -19,11 +20,11 @@ interface InvoiceSummary {
 export const InvoicesPage: React.FC = () => {
   const { isTestAccount } = useAuth();
   const [invoices, setInvoices] = useState<InvoiceSummary[]>([]);
-  const [customers, setCustomers] = useState<Array<{ id: string; name: string }>>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; name: string; email?: string }>>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [isNewOpen, setIsNewOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isActionBusy, setIsActionBusy] = useState(false);
   const [hasRealData, setHasRealData] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -82,7 +83,6 @@ export const InvoicesPage: React.FC = () => {
   ];
 
   const fetchInvoicesAndCustomers = async () => {
-    setIsLoading(true);
     try {
       const [invRes, custRes] = await Promise.allSettled([
         apiRequest<any[]>('/invoices/'),
@@ -91,33 +91,41 @@ export const InvoicesPage: React.FC = () => {
 
       const realInvoices = invRes.status === 'fulfilled' ? invRes.value : [];
       const realCustomers = custRes.status === 'fulfilled' ? custRes.value : [];
+      const customerEmailMap: Record<string, string> = {};
 
       if (realCustomers.length > 0) {
-        setCustomers(realCustomers.map((c: any) => ({ id: c.id, name: c.name })));
+        realCustomers.forEach((c: any) => {
+          if (c.id && c.email) customerEmailMap[c.id] = c.email;
+        });
+        setCustomers(realCustomers.map((c: any) => ({ id: c.id, name: c.name, email: c.email })));
         if (!selectedCustomerId) setSelectedCustomerId(realCustomers[0].id);
       }
 
       if (realInvoices && realInvoices.length > 0) {
         setHasRealData(true);
-        const mapped: InvoiceSummary[] = realInvoices.map((inv: any) => ({
-          id: inv.id,
-          number: inv.invoice_number,
-          customer: inv.customer_name || 'Customer',
-          customerId: inv.customer_id,
-          subtotal: Number(inv.subtotal || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
-          vat: Number(inv.tax_amount || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
-          total: Number(inv.total_amount || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
-          balanceDue: Number(inv.balance_due || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
-          status: inv.status,
-          etimsStatus:
-            inv.etims_status === 'MANUALLY_RECORDED'
-              ? 'Recorded manually'
-              : inv.etims_status === 'PENDING_REVIEW'
-              ? 'Pending submission'
-              : inv.status === 'DRAFT'
-              ? 'Draft'
-              : 'Under review',
-        }));
+        const mapped: InvoiceSummary[] = realInvoices.map((inv: any) => {
+          let label = 'Not submitted';
+          if (inv.status === 'DRAFT') label = 'Draft';
+          else if (inv.etims_status === 'ACCEPTED') label = 'Accepted by KRA';
+          else if (inv.etims_status === 'MANUALLY_RECORDED') label = 'Recorded manually';
+          else if (inv.etims_status === 'PENDING_SUBMISSION' || inv.etims_status === 'PENDING_REVIEW') label = 'Pending submission';
+          else if (inv.etims_status === 'FAILED' || inv.etims_status === 'REJECTED') label = inv.etims_status;
+          else if (inv.etims_status === 'NOT_SUBMITTED') label = 'Awaiting submission';
+
+          return {
+            id: inv.id,
+            number: inv.invoice_number,
+            customer: inv.customer_name || 'Customer',
+            customerEmail: customerEmailMap[inv.customer_id],
+            customerId: inv.customer_id,
+            subtotal: Number(inv.subtotal || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+            vat: Number(inv.tax_amount || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+            total: Number(inv.total_amount || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+            balanceDue: Number(inv.balance_due || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+            status: inv.status,
+            etimsStatus: label,
+          };
+        });
         setInvoices(mapped);
         if (!selectedId || !mapped.find((i) => i.id === selectedId)) {
           setSelectedId(mapped[0].id);
@@ -141,8 +149,6 @@ export const InvoicesPage: React.FC = () => {
         setInvoices([]);
         setSelectedId('');
       }
-    } finally {
-      setIsLoading(false);
     }
   };
 
@@ -225,12 +231,85 @@ export const InvoicesPage: React.FC = () => {
     }
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!selectedInvoice) return;
     if (hasRealData) {
-      window.open(`/api/v1/invoices/${selectedInvoice.id}/pdf`, '_blank');
+      try {
+        await apiDownload(`/invoices/${selectedInvoice.id}/pdf`, `${selectedInvoice.number}.pdf`);
+        showToast(`Downloaded ${selectedInvoice.number}.pdf`);
+      } catch (err: any) {
+        showToast(err.message || 'Failed to download PDF.');
+      }
     } else {
       showToast(`Streaming PDF for ${selectedInvoice.number}...`);
+    }
+  };
+
+  const handleIssueInvoice = async () => {
+    if (!selectedInvoice || selectedInvoice.status !== 'DRAFT') return;
+    try {
+      setIsActionBusy(true);
+      if (hasRealData) {
+        await apiRequest(`/invoices/${selectedInvoice.id}/issue`, { method: 'POST' });
+        await fetchInvoicesAndCustomers();
+      } else {
+        setInvoices(
+          invoices.map((inv) =>
+            inv.id === selectedInvoice.id
+              ? { ...inv, status: 'ISSUED_INTERNAL', etimsStatus: 'Awaiting submission' }
+              : inv
+          )
+        );
+      }
+      showToast(`Invoice ${selectedInvoice.number} issued and posted to General Ledger.`);
+    } catch (err: any) {
+      showToast(err.message || 'Failed to issue invoice.');
+    } finally {
+      setIsActionBusy(false);
+    }
+  };
+
+  const handleEnqueueEtims = async () => {
+    if (!selectedInvoice || selectedInvoice.status === 'DRAFT') return;
+    try {
+      setIsActionBusy(true);
+      if (hasRealData) {
+        await apiRequest('/tax/etims/queue/enqueue', {
+          method: 'POST',
+          body: JSON.stringify({ invoice_id: selectedInvoice.id }),
+        });
+        await fetchInvoicesAndCustomers();
+      }
+      showToast(`Invoice ${selectedInvoice.number} queued for eTIMS compliance.`);
+    } catch (err: any) {
+      showToast(err.message || 'Failed to enqueue invoice.');
+    } finally {
+      setIsActionBusy(false);
+    }
+  };
+
+  const handleSendInvoiceEmail = async () => {
+    if (!selectedInvoice) return;
+    const recipient =
+      selectedInvoice.customerEmail ||
+      window.prompt(`Enter recipient email for ${selectedInvoice.number}:`, '');
+    if (!recipient || !recipient.trim()) return;
+    try {
+      setIsActionBusy(true);
+      if (hasRealData) {
+        await apiRequest('/automations/invoices/delivery', {
+          method: 'POST',
+          body: JSON.stringify({
+            invoice_id: selectedInvoice.id,
+            recipient_email: recipient.trim(),
+          }),
+        });
+      }
+      showToast(`Invoice ${selectedInvoice.number} delivery sent to ${recipient.trim()}.`);
+    } catch (err: any) {
+      showToast(err.message || 'Failed to deliver invoice notice.');
+    } finally {
+      setIsActionBusy(false);
     }
   };
 
@@ -320,9 +399,9 @@ export const InvoicesPage: React.FC = () => {
                             className={`inline-block px-3 py-1 rounded-full text-xs font-semibold ${
                               inv.etimsStatus === 'Pending submission'
                                 ? 'bg-indigo-100 text-indigo-800'
-                                : inv.etimsStatus === 'Under review'
+                                : inv.etimsStatus === 'Under review' || inv.etimsStatus === 'Awaiting submission'
                                 ? 'bg-amber-100 text-amber-800'
-                                : inv.etimsStatus === 'Recorded manually'
+                                : inv.etimsStatus === 'Recorded manually' || inv.etimsStatus === 'Accepted by KRA'
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-slate-100 text-slate-700'
                             }`}
@@ -378,14 +457,49 @@ export const InvoicesPage: React.FC = () => {
               </div>
 
               {/* Action Buttons */}
-              <div className="pt-4 space-y-3">
+              <div className="pt-4 space-y-2.5">
+                {selectedInvoice.status === 'DRAFT' && (
+                  <button
+                    type="button"
+                    disabled={isActionBusy}
+                    onClick={handleIssueInvoice}
+                    className="w-full py-3 px-4 rounded-xl bg-[#16A6D9] hover:bg-[#1392C0] text-slate-950 font-bold text-xs transition flex items-center justify-center space-x-2"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Issue invoice &amp; post GL</span>
+                  </button>
+                )}
+                {selectedInvoice.status !== 'DRAFT' &&
+                  selectedInvoice.etimsStatus !== 'Recorded manually' &&
+                  selectedInvoice.etimsStatus !== 'Accepted by KRA' && (
+                    <button
+                      type="button"
+                      disabled={isActionBusy}
+                      onClick={handleEnqueueEtims}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#16A6D9]/15 hover:bg-[#16A6D9]/25 text-[#16A6D9] border border-[#16A6D9]/30 font-bold text-xs transition"
+                    >
+                      Sync to eTIMS queue
+                    </button>
+                  )}
                 <button
+                  type="button"
+                  disabled={isActionBusy}
                   onClick={handleMarkAsReviewed}
                   className="w-full py-3 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-950 font-bold text-xs transition"
                 >
                   Mark as manually recorded
                 </button>
                 <button
+                  type="button"
+                  disabled={isActionBusy}
+                  onClick={handleSendInvoiceEmail}
+                  className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 font-semibold text-xs transition flex items-center justify-center space-x-2 border border-slate-800"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Send invoice notice (Email)</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleDownloadPdf}
                   className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 font-semibold text-xs transition flex items-center justify-center space-x-2 border border-slate-800"
                 >
